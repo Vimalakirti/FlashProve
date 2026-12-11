@@ -276,6 +276,10 @@ __global__ void kS_sparse_bits(const int *es, int NT, int LamM, int NE, u32 *bit
   __syncthreads();
   for (int i = threadIdx.x; i < n; i += blockDim.x) notS[i] = bits[i] ? F::zero() : F::one();
 }
+// notS[i] = 1 - bits[i] as field elements, i < n.
+__global__ void kS_notS(const u32 *bits, int n, T *notS) {
+  GRID_LOOP(i, (size_t)n) notS[i] = bits[i] ? F::zero() : F::one();
+}
 // exr 2: zeroes the entries of experts outside S in a routed kind's table, laid out
 // [limb][lm][e][k] with nk entries k (n entries in all).
 __global__ void kS_maskS(T *tab, size_t n, int nk, int NE, int LamM, const u32 *bits) {

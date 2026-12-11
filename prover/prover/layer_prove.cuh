@@ -67,6 +67,29 @@ inline int Prover::g_commit(int g) {
     gs::kS_sparse_bits<<<1, 1024>>>(K.g.b.es, NT, LamM, NE, Q.sbits, Q.notS);
     std::vector<u32> h((size_t)LamM * NE);
     CK(cudaMemcpy(h.data(), Q.sbits, h.size() * sizeof(u32), cudaMemcpyDeviceToHost));
+#ifndef SERVING_BUILD
+    // Test hook for the verifier: FP_TEST_DROP_EXPERT=<g> leaves out of group g's set S its first
+    // expert in use, as a prover that claims fewer experts would. The proof must then be rejected.
+    if (const char *drop = getenv("FP_TEST_DROP_EXPERT"))
+      if (atoi(drop) == g)
+        for (u32 &b : h)
+          if (b) {
+            b = 0;
+            CK(cudaMemcpy(Q.sbits, h.data(), h.size() * sizeof(u32), cudaMemcpyHostToDevice));
+            gs::kS_notS<<<1, 256>>>(Q.sbits, (int)h.size(), Q.notS);
+            printf("# TEST: FP_TEST_DROP_EXPERT: an expert in use is left out of group %d's set of experts\n", g);
+            break;
+          }
+    {
+      std::string counts;
+      for (int lm = 0; lm < LamM; lm++) {
+        int k = 0;
+        for (int e = 0; e < NE; e++) k += h[(size_t)lm * NE + e] != 0;
+        counts += " " + std::to_string(k);
+      }
+      printf("# exr 2: group %d: experts in the request's set, per MoE layer (of %d):%s\n", g, NE, counts.c_str());
+    }
+#endif
     Q.hbits.assign(h.begin(), h.end());
   }
   stage_clock.at(StageClock::Commit);

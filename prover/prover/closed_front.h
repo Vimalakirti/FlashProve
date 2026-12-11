@@ -48,11 +48,18 @@
 #ifndef CLOSED_KEEPS_THE_TEST_WORD
 #define CLOSED_KEEPS_THE_TEST_WORD 0
 #endif
+// A test build (not SERVING_BUILD) also keeps FP_TEST_DROP_EXPERT: the test hook for exr 2 in
+// prover/prover/layer_prove.cuh, which makes a false set S that the verifier must reject.
+#ifndef SERVING_BUILD
+#define CLOSED_KEEPS_DROP , "FP_TEST_DROP_EXPERT"
+#else
+#define CLOSED_KEEPS_DROP
+#endif
 // The variables that the restart keeps, besides CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER.
 #if CLOSED_KEEPS_THE_TEST_WORD
-#define CLOSED_KEEPS "HOME", "TMPDIR", "ROWS_LOSE_COINS", "ROWS_LOSE_COPY", "ROWS_LOSE_LAUNCH"
+#define CLOSED_KEEPS "HOME", "TMPDIR" CLOSED_KEEPS_DROP, "ROWS_LOSE_COINS", "ROWS_LOSE_COPY", "ROWS_LOSE_LAUNCH"
 #else
-#define CLOSED_KEEPS "HOME", "TMPDIR"
+#define CLOSED_KEEPS "HOME", "TMPDIR" CLOSED_KEEPS_DROP
 #endif
 // For root the restart keeps one more variable: SUDO_UID, in which sudo gives the user ID of the
 // account that ran it. SUDO_UID is kept across the restart only. After the restart
