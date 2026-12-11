@@ -311,6 +311,10 @@ struct ReqSizes {
   // sample's error grows with the list size of its oracle message's group. Not read if there are
   // none; otherwise it must have a code.
   GroupSize at_start;
+  // If not empty: one group for each `at_start` message, in order, in place of `at_start`. A
+  // chunk of a session (blocks/frame/session_kv.h) sends the masks of its claims on each table of
+  // keys and values at the start, and each is tested in that table's LIN.
+  std::vector<GroupSize> at_start_each;
 };
 // Appends the rounds of a segment's sub-proof that follow the SEND of one of its commit points.
 using ReqSubPlan = std::function<void(Plan &, size_t link, unsigned moment)>;
@@ -338,6 +342,7 @@ inline void req_plan(Plan &p, const Codes &codes, const ReqShape &s, const ReqSi
   BLK_REQUIRE(!last_fault, last_fault ? last_fault : "");
   const std::vector<ReqGroup> groups = req_groups(s);
   BLK_REQUIRE(s.at_start.empty() || z.at_start.main.ell, "request: something rides at the start, and the sizes do not say with which list its sample is priced");
+  BLK_REQUIRE(z.at_start_each.empty() || z.at_start_each.size() == s.at_start.size(), "request: the sizes name a group for some messages at the start only");
   // `group`: the one that these oracle messages join.
   // `riders`: the last `riders` entries of `sent` only ride: they are priced with their own group's
   // list size. (To ride is to join no group of the frame: these are the `at_start` messages, and
@@ -347,7 +352,11 @@ inline void req_plan(Plan &p, const Codes &codes, const ReqShape &s, const ReqSi
   auto send = [&](const std::string &where, const std::vector<OracleNotice> &sent, const GroupSize &group, size_t riders, bool own_round) {
     std::vector<SampleSize> sampled;
     for (size_t i = 0; i < sent.size(); i++)
-      if (sent[i].shape.answers > 0) sampled.push_back(SampleSize{Send::cube(codes, sent[i].shape).bits, {i + riders < sent.size() ? group : z.at_start}});
+      if (sent[i].shape.answers > 0) {
+        const size_t rider = i + riders - sent.size();  // meaningful only for a rider
+        const GroupSize &own = i + riders < sent.size() ? group : z.at_start_each.empty() ? z.at_start : z.at_start_each[rider];
+        sampled.push_back(SampleSize{Send::cube(codes, sent[i].shape).bits, {own}});
+      }
     plan_send(p, where, sampled, (unsigned)tree_sizes(codes, sent).size(), own_round);
   };
   // A sub-proof's planner may change the plan's scope (`Scope` in blocks/numbers/setting.h: how

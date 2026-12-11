@@ -1049,6 +1049,23 @@ inline bool size_recorded_table(const Setting &s, TableSize &T, u64 requests, un
   T.distances.m_once = m_once, T.distances.m_later = m_later;
   return true;
 }
+/* A table that is tested once only, and by a batch: a session's table of keys and values
+   (blocks/frame/session_kv.h), made by the prover during the session and folded once at its close,
+   for all chunks that leave claims on it. Its one test (TableTest::ONE_TIME) is priced at m_once,
+   with `requests` members sharing the fold point and the scope of a batch's shared chain; the record
+   is sized as size_recorded_table() sizes it. m_later is set to m_once and never used. */
+inline bool size_session_table(const Setting &s, TableSize &T, u64 requests, unsigned point_variables) {
+  const u64 m = largest_m([&](u64 m) {
+    const Proximity x = johnson(s, T.code, m);
+    if (x.bad()) return false;
+    const Bound point = Bound(Big(requests)) * field_error(s, point_variables) + table_fold_error(s, T, x);
+    return point.error() <= goal_of(s, ErrorKind::CLOSENESS, Scope::SHARED) &&
+           sample_error(s, x.list, ceil_log2(T.code.ell), T.answers).error() <= Real::two_to(-(long)s.target);
+  });
+  if (!m) return false;
+  T.distances.m_once = T.distances.m_later = m;
+  return true;
+}
 /* RECORD: the table's record. Its seeds are a function of the table's name (root, configuration
    digest, shape: `index_name`), computed by `record_seeds` (both in blocks/iop/foldeq.h). They
    are drawn on a separate chain, without salt or proof of work: a name has one set of seeds, and

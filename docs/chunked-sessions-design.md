@@ -1,8 +1,9 @@
 # Chunked sessions: proving a long reply chunk by chunk, paying per chunk only for routed experts
 
 Status, 2026-12-11: phases 1, 2 and 4 of section 5 are implemented on the branch
-`chunked-sessions` (section 6); phase 3 (KV across chunks, needed for replies longer than T) and
-the hiding of expert identity are designed, not implemented. It ports two techniques of the zkMoE
+`chunked-sessions` (section 6); of phase 3 (KV across chunks, needed for replies longer than T)
+the library part is implemented and tested on toy sizes, the prover and verifier part is not; the
+hiding of expert identity is designed, not implemented. It ports two techniques of the zkMoE
 prover (session-deferred weight openings, and streamed chunk-by-chunk proving with a committed KV
 cache) to FlashProve's protocol. File references are to this repository unless they name zkMoE.
 
@@ -107,14 +108,19 @@ earlier chunks' keys and values instead of a fixed window.
 
 - A chunk proves c = 2^lc positions p0 .. p0 + c - 1 of the reply (p0 = j c). Its queries attend
   to keys 0 .. p0 + c - 1.
-- **KV session objects.** Each chunk commits K and V of its own positions, per layer, in a message
-  of its first chain that is *not* folded into the chain's own proximity test. Its root is part of
-  the chunk's seal. Later chunks' attention sub-proofs leave linear claims on these messages.
-- **Settled at the close.** The session's closing chain takes every chunk's seal; for each kept KV
-  message it runs one proximity test that proves all the claims later chunks made on it.
+- **KV tables.** Each chunk commits K and V of its own positions, for every layer, as a table of
+  its own (an `Index`, like the weight table), named (root and record) in its file before its
+  first chain and bound in the statement of its own and every later chunk's first chain. Later
+  chunks' attention sub-proofs leave pending claims on these tables, each table's claims masked by
+  an index-mask message of their own (`blocks/frame/session_kv.h`).
+- **Settled at the close.** Each KV table gets one LIN shared chain at the close, with the chunks
+  that read it as its batch (fold point from a binding tree of their seals). It is the table's
+  only test, priced as a one-time test with a fold point shared by up to `slots` members
+  (`size_session_table`). Each chunk's second chain then runs LIN's second part on the weight
+  table and on every KV table it read.
 - **Attention over a prefix.** The attention sub-proof becomes c queries x (p0 + c) keys with the
   causal mask offset by p0 and the rotary tables at positions p0 + t; keys before p0 come from the
-  kept messages. The plan's shapes then depend on the chunk's number, which the verifier knows.
+  earlier chunks' KV tables. The plan's shapes then depend on the chunk's number, which the verifier knows.
 - Rotary and softmax tables stay public functions of the position, now up to the session's
   length instead of T.
 
@@ -165,20 +171,23 @@ over a prefix, in prover, verifier and format alike.
 |---|---|---|
 | `exr 1`: the routed experts' index is class A on rows only, so each expert fills whole rows of W | committer and prover `common/weight_layout.h`, `head/claims_lib.cuh`; verifier `vf_weights_layout.h`; format 11.5 | `examples/target_small_f2_exr`: commit, prove, verify: YES |
 | `exr 2`: per request the set S of routed experts, sent as plain scalars of each layer segment (`LamM*NE` bits); one hidden zero equation sel_e(rt)(1 - b_e) = 0 per expert; the routed claims' expert factor is zero off S; row passes and their tables only over S | prover `head/stack.cuh` (kS_sparse_bits, kS_maskS, kS_facA), `prover/layer_walk.cuh`, `prover/layer_prove.cuh`, `weights_blocks/block_weights.cuh`; verifier `vf_layers_check.inc`, `vf_layers_plan.inc`, `vf_segments.inc`; frame `blocks/frame/configure.h` (other links may carry plain scalars) | `examples/target_small_f2_exr2`, `target_small_f2_ne256_exr2`: YES; `prover/tests/exr2_sparse_test.sh`: the honest proof is accepted, a proof whose S leaves out an expert in use (test hook `FP_TEST_DROP_EXPERT`) is refused |
+| KV tables settled at the close (library, phase 3's first step): each chunk k commits a table of keys and values before its first chain and leaves pending claims on tables 0 .. k, each table's claims masked by an index-mask message of their own; at the close each table gets one LIN shared chain over the chunks that read it (one-time test, batch scopes, fold point shared by up to `slots` members), and each chunk's second chain runs LIN's second part on the weight table and on its tables; every chunk stands at place k of every binding tree | `blocks/frame/session_kv.h` (`configure_session`, `bind_chunk`, `check_session`), `blocks/numbers/blocks.h` (`size_session_table`), `blocks/frame/lin_frame.h` (`LinLines::batch_scopes`), `blocks/iop/req.h` (`ReqSizes::at_start_each`) | `blocks/frame/tests/session_kv_test.cpp` (toy sizes, CPU): 3 chunks accepted; refused: a chunk that reads values not in an earlier chunk's table or its own, another session's chunk or session file, chunks in another order, a missing last chunk, damage to both kinds of file |
 | `cp_prove -session -batch N` with `-in`, `-out`: a session is one batch keyed before any chunk exists (key list "a session", every slot "no request"); chunk j is `<j>.req`, proved (first chain) as soon as it appears; the file `close` starts the shared chain and the second chains | `prover/service.cuh` (prove_the_batch), `prover/isk.cuh`, `prover/spool.h` (read_chunk), `common/coin_keys.h` and `second_writing/schedule_keys.h` (both forms of the key list) | `prover/tests/session_test.sh`: 4 chunks on the small exr 2 kit and 8 on the 256-expert kit, every proof YES with the unchanged `cp_verify` |
 
 Not done, and what it takes:
 
 - **Phase 3, KV across chunks.** Today every chunk is a window of its own T tokens: a session
-  proves N windows under one opening, not one reply of N*T tokens. A chunk's attention must read
-  the earlier chunks' K and V (section 3.3): a committed object that outlives its request (today
-  `ReqMessage::life` must end within the request, `blocks/iop/req.h`), an attention sub-proof with
+  proves N windows under one opening, not one reply of N*T tokens. The claims on earlier chunks'
+  K and V are settled LIN-style at the close (the user's choice, 2026-12-11); the library half of
+  that is done (`blocks/frame/session_kv.h`, the row above), with stand-in claims. Still to do:
+  the prover and `cp_verify` writing and reading chunk files and the session's file (a KV table per
+  chunk on the GPU, holding kx and v of its positions for every layer, tied to the chunk's own
+  `qa` by a claim at a random point), an attention sub-proof with
   c queries x (p0 + c) keys (a region of full tiles beside today's causal square; argmax index of
   log2(p0 + c) bits; the IX key's factor), rotary positions p0 + t (the `trope` digest then over
   the session's length), p0 in the statement, and a verifier that reads a session's proofs in order.
-  Two ways to settle the claims on earlier K, V: pending rows settled LIN-style at the close
-  (cheapest per chunk), or a running re-commitment of the prefix per chunk (simpler, cost grows
-  with the prefix).
+  A KV table's code reuses the weight table's rate and random tail; its hiding conditions are not
+  yet argued, and its test is priced, not proved, in Lean.
 - **Hiding the experts (section 4, Y-lite).** `exr 2` shows S, the set of experts that each
   request's tokens use per MoE layer, to every holder of the proof.
 - **The SCH stack sumcheck still runs over all NE experts** in `exr 2`: the entries off S are zero

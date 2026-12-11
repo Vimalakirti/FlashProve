@@ -23,6 +23,7 @@ frame/tests/link_frame_test.cpp
 frame/tests/req_frame_test.cpp
 frame/tests/scope_test.cpp
 frame/tests/seam_test.cpp
+frame/tests/session_kv_test.cpp
 frame/tests/small_key_test.cpp
 frame/tests/tested_table_test.cpp
 frame/tests/wf_frame_test.cpp

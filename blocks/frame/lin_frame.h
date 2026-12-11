@@ -35,6 +35,10 @@ struct LinLines {
   // See `VectorLay` (blocks/iop/foldeq.h), `LinShape::masks_ahead`, `IoppChoice::masks_ride`.
   bool rows_high = true, masks_ahead = true, masks_ride = true;
   bool one_time = false;         // committer's one-time test: a batch of one at the one-time radius
+  // With one_time: the test is the table's only one, but a batch's (a session's tables of keys and
+  // values, blocks/frame/session_kv.h): its chains have the scopes of a batch (shared, request),
+  // not the committer's, and `requests` members share its fold point.
+  bool batch_scopes = false;
   u64 columns_elsewhere = 0;     // columns of this table that LINK proofs to other tables open
 };
 
@@ -81,7 +85,8 @@ inline LinSized lin_sized(const Setting &s, const LinLines &L, const TableSize &
   x.lines = L;
   std::string &why = x.refused;
   LinShape &S = x.S;
-  const Scope shared = L.one_time ? Scope::ONCE : Scope::SHARED, request = L.one_time ? Scope::ONCE : Scope::REQUEST;
+  const bool once_scopes = L.one_time && !L.batch_scopes;
+  const Scope shared = once_scopes ? Scope::ONCE : Scope::SHARED, request = once_scopes ? Scope::ONCE : Scope::REQUEST;
   const bool split = L.folded.log_n != L.omega.log_n || L.folded.log_ell != L.omega.log_ell;
   if (L.own.log_n != L.omega.log_n || L.own.log_ell != L.omega.log_ell) return why = "own: a request's group has Omega's main code", x;
   if (split && (L.folded.mask_log_n != L.omega.mask_log_n || L.folded.mask_log_ell != L.omega.mask_log_ell))

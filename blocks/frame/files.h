@@ -253,14 +253,14 @@ inline Sized sized_table(const Parameters &par, u64 index_rows) {
 // In this file only the shared chain starts without a salt.
 inline void add_table_chains(FilePlan &f, const Setting &s, const Parameters &par, const Codes &codes, const LinSized &x, bool compact) {
   {
-    Plan p = new_chain(s, x.lines.one_time ? Scope::ONCE : Scope::SHARED, compact);
+    Plan p = new_chain(s, x.lines.one_time && !x.lines.batch_scopes ? Scope::ONCE : Scope::SHARED, compact);
     plan_chain_start(p, "shared chain", false);
     lin_plan_shared(p, codes, x, table_tree_of(s, par));
     plan_seal(p, "shared chain");
     add_chain(f, "shared chain", p);
   }
   {
-    Plan p = new_chain(s, x.lines.one_time ? Scope::ONCE : Scope::REQUEST, compact);
+    Plan p = new_chain(s, x.lines.one_time && !x.lines.batch_scopes ? Scope::ONCE : Scope::REQUEST, compact);
     plan_chain_start(p, "second chain", true);
     lin_plan_second(p, codes, x, tree_sizes(codes, {x.input}));
     add_chain(f, "second chain", p);
@@ -291,7 +291,7 @@ inline FilePlan file_proof(const Sized &z, const Subproofs &sub, bool compact) {
   {
     Plan p = new_chain(s, Scope::REQUEST, compact);
     plan_chain_start(p, "first chain", true);
-    req_plan(p, z.proof_codes, z.request, ReqSizes{z.d.link.group, z.d.last.stages, sub.open_rows, z.batch.own.stages[0].g}, sub.plan);  // `at_start` is tested in LIN's `own` group
+    req_plan(p, z.proof_codes, z.request, ReqSizes{z.d.link.group, z.d.last.stages, sub.open_rows, z.batch.own.stages[0].g, {}}, sub.plan);  // `at_start` is tested in LIN's `own` group
     if (sub.after_links) sub.after_links(p), p.begin_scope(Scope::REQUEST);  // it may have changed the scope
     plan_member_rows(p, "rows on the table", sub.pending_rows, z.batch.S.k_col());  // BATT, if several: the pending claims into one
     lin_plan_first(p, z.proof_codes, z.batch);
