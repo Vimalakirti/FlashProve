@@ -121,7 +121,48 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
   times.leaf = batch.leaf;
   times.head = epoch() - head_begins;
   const double waves_begin = epoch();
-  for (int first = 0; first < batch.B; first += args.in_step) {
+  // A session (-session): chunk j is seated in slot j when its file appears and proved at once, as a
+  // batch pass of its own; `close` ends the loop. Passes and walks follow one another
+  // (no_walk_follows stays false), since no pass knows whether it is the last.
+  for (int j = 0; args.session && j <= batch.B; j++) {
+    stop_if_asked();
+    if (j == batch.B) { // full: no chunk more fits; the session waits for its `close`
+      std::vector<uint32_t> none;
+      const int got = spool.read_chunk(j, none);
+      if (got != 0) {
+        printf("refused (cp-session): %s\n", got < 0 ? spool.why : "the session holds -batch chunks already: a further chunk file was found");
+        return the_batch_gets_no_proof(End::Refused, times);
+      }
+      session_closed_at = epoch();
+      break;
+    }
+    Slot &s = batch.slot[j];
+    const double asked = epoch();
+    const int got = spool.read_chunk(j, s.tokens);
+    if (got < 0) {
+      printf("refused (cp-session): chunk %d: %s\n", j, spool.why);
+      return the_batch_gets_no_proof(End::Refused, times);
+    }
+    if (got == 0) {
+      if (!j) {
+        printf("refused (cp-session): the session was closed before its first chunk\n");
+        return the_batch_gets_no_proof(End::Refused, times);
+      }
+      session_closed_at = epoch();
+      for (int e = j; e < batch.B; e++) batch.slot[e].coins.reset(); // slots without a chunk
+      break;
+    }
+    s.state = SlotState::Live;
+    snprintf(s.id, sizeof s.id, "%d", j);
+    const double arrived = epoch();
+    wave_carries = false;
+    weight_stream.no_walk_follows = false;
+    weight_stream.rooms_will_be_lent = false;
+    if (int rc = prove_wave(*this, Wave{&batch, j, 1})) return rc;
+    if (args.measure)
+      (void)closed_front.say_closed("measure: session chunk %d waited %.3f proved %.3f s\n", j, arrived - asked, epoch() - arrived);
+  }
+  for (int first = 0; !args.session && first < batch.B; first += args.in_step) {
     stop_if_asked();
     const Wave wave{&batch, first, std::min(args.in_step, batch.B - first)};
     // Without -overlap a batch's last batch pass skips loads for a further read of the weights
@@ -192,6 +233,8 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
   ending.times.fold_walk -= ending.times.fold_next;
   const int rc = end_the_batch(false);
   times = ending.times;
+  if (args.session && args.measure)
+    (void)closed_front.say_closed("measure: session closed: from the file close to the proofs' release %.3f s\n", epoch() - session_closed_at);
   return rc;
 }
 
@@ -622,6 +665,7 @@ inline int Prover::open_the_spool() {
     printf("refused (cp-spool): %s\n", spool.why);
     return refused("cp-spool");
   }
+  if (args.session) spool.be_a_session();
   if (spool.took_over) printf("the folder named with -out held only .tmp of a batch that ended early: what was staged there and never released has been removed\n");
   // Two additions to stop() (ends.h). First (g_end_first), before any key or mask is zeroed,
   // Spool::shut() sets a flag, without allocating: a thread that runs on during the wipe can begin

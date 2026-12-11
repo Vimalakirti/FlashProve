@@ -28,6 +28,12 @@ struct Arguments {
   bool measure = false;        // print lines that begin with "measure:", with each batch's times
   bool end_when_empty = false; // end, as with the stop file, when a batch is due and no request is waiting
   bool keep_for_the_audit = false; // with -in: keep the batch's 32 system bytes in isk/audit/
+  // -session (with -in, -out and -batch N): a chunked session (docs/chunked-sessions-design.md, 3.2).
+  // The batch of up to N requests ("chunks") is keyed before any chunk exists; chunk j is the file
+  // <j>.req (j = 0, 1, ..) of the -in folder, proved (its first chain) as soon as it appears; the
+  // empty file `close` in that folder ends the session: the shared chain and the second chains run
+  // then, and every chunk's proof is written.
+  bool session = false;
   long long most_batches = 0;  // end, as with the stop file, after this many batches; 0: no limit
   // If the next batch is ready when a batch's passes end, the batch is set aside: each pass
   // ("walk") of its opening of the weight table uses what a later batch's pass loads, or runs alone
@@ -143,7 +149,10 @@ struct Arguments {
         "request). The answer is out/<id>.y and then out/<id>.proof, or the empty out/<id>.failed. Before the last of them comes "
         "out/<id>.tag, for the front end alone (prover/prover/spool.h). The empty file stop ends the process after the current batch\n"
         "  -batch B          with -spool: the largest number of requests in a batch: 1 to 64, and at most the parameter file's line slots; "
-        "default 1\n"
+        "default 1. With -session: the most chunks of the session\n"
+        "  -session          with -in, -out and -batch: a chunked session. The batch is keyed before its requests exist; then chunk j is "
+        "the file <j>.req (j = 0, 1, ..; write it elsewhere and rename it into the folder) and its first chain is proved as soon as it appears; the empty "
+        "file close ends the session, after which the shared chain and every chunk's second chain are proved and the responses <j>.y, <j>.proof written\n"
         "  -in-step k        how many requests of a batch are proved together, layer group by layer group, in one pass "
         "over the weights: 1 to 16, and at most the batch; default 1\n"
         "  Timing is not hidden: a batch's time is visible and, through it, the number of requests in the batch, "
@@ -267,6 +276,7 @@ struct Arguments {
                          : a == "-overlap"        ? &overlap
                          : a == "-overlap-two"    ? &overlap_two
                          : a == "-huge-pages"     ? &huge_pages
+                         : a == "-session"        ? &session
                          SERVING_OR(, : a == "-test-no-requests" ? &test_no_requests)
                                                   : nullptr;
       if (flag) {
@@ -305,7 +315,10 @@ struct Arguments {
     if (isk.empty()) return fault("-isk is required");
     if (spool.empty() ? in.empty() || out.empty() : !in.empty() || !out.empty())
       return fault("give either -in and -out (one batch) or -spool (a service)");
-    if (one_batch() && (batch_given || end_when_empty || most_batches || overlap))
+    if (session && (!one_batch() || !batch_given))
+      return fault("-session goes with -in, -out and -batch N: N is the most chunks that the session can hold");
+    if (session && in_step != 1) return fault("-session proves one chunk at a time: -in-step 1");
+    if (one_batch() && ((batch_given && !session) || end_when_empty || most_batches || overlap))
       return fault("-batch, -end-when-empty, -most-batches, -overlap and -overlap-two go with -spool: with -in the batch is the "
                    "folder's requests");
     if (batch < 1 || batch > 64) return fault("-batch takes 1 to 64");

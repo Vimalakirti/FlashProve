@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+#
+# Test of a chunked session (cp_prove -session; docs/chunked-sessions-design.md, 3.2). Needs a test
+# build (BUILD) and a work folder that examples/run_target_example.sh has filled for a kit whose
+# policy has slots >= N. Starts cp_prove -session -batch N, then hands it N chunks one by one, each
+# GAP seconds after the last (default 0: as soon as the previous one is proved), then the file close.
+# Every chunk's proof must verify. Chunk 0 is the kit's request; chunk j > 0 is that request with
+# its first checked position r raised by j, so the chunks differ while every token stays the model's.
+#   BUILD=... tests/session_test.sh <work folder> [N] [GAP]
+set -u
+W=${1:?usage: session_test.sh <work folder> [N] [GAP seconds]}
+N=${2:-4}
+GAP=${3:-0}
+B=${BUILD:?set BUILD}
+cd "$W" || exit 2
+id=$(sed -n 's/^commitment ID: //p' cp_commit.log | tr -d ' ')
+[ -n "$id" ] || { echo "no commitment ID in $W/cp_commit.log"; exit 2; }
+rm -rf session && mkdir -m 700 session session/in session/stage
+for ((j = 0; j < N; j++)); do
+  python3 - "$W/in/example.req" "$W/session/stage/$j.req" "$j" <<'PY'
+import struct, sys
+b = bytearray(open(sys.argv[1], 'rb').read())
+j = int(sys.argv[3])
+T = len(b) // 4 - 2
+r, e = struct.unpack_from('<2I', b, 4 * T)
+if j:
+    struct.pack_into('<I', b, 4 * T, min(r + j, e - 1))  # chunk j covers r + j .. e - 1
+open(sys.argv[2], 'wb').write(bytes(b))
+PY
+done
+env HOME="$PWD/home" TMPDIR="$PWD/tmp" "$B/cp_prove" -isk "$PWD/isk" -in "$PWD/session/in" -out "$PWD/session/out" \
+  -session -batch "$N" -measure > session/prove.log 2>&1 &
+pid=$!
+# wait for the end of set-up: the program's line that says that it is ready
+until grep -q "^measure: ready" session/prove.log || ! kill -0 $pid 2>/dev/null; do sleep 0.2; done
+for ((j = 0; j < N; j++)); do
+  mv "session/stage/$j.req" "session/in/$j.req"
+  echo "chunk $j handed over at $(date +%s.%N)"
+  # wait until chunk j is proved, then GAP seconds
+  until grep -q "^measure: session chunk $j " session/prove.log || ! kill -0 $pid 2>/dev/null; do sleep 0.05; done
+  sleep "$GAP"
+done
+: > session/in/close
+echo "close at $(date +%s.%N)"
+wait $pid
+rc=$?
+echo "cp_prove exit $rc"
+grep "^measure: session\|^measure: batch" session/prove.log | sed 's/coins drawn.*//'
+fail=$((rc != 0))
+for ((j = 0; j < N; j++)); do
+  "$B/cp_verify" config ivk "session/in/$j.req" "session/out/$j.y" "session/out/$j.proof" -id "$id" > "session/verify-$j.log" 2>&1
+  r=$?
+  echo "chunk $j: cp_verify exit $r, $(tail -n 1 session/verify-$j.log)"
+  [ $r = 0 ] || fail=1
+done
+exit $fail

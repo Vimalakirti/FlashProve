@@ -1118,6 +1118,27 @@ private:
   uint32_t V = 0;
   int root = -1, in = -1, work = -1, out = -1, tmp = -1;
   bool plain = false; // true for a single batch (`open_one_batch`)
+  bool session = false; // a single batch that is a session (-session): see take_the_folder(), read_chunk()
+public:
+  void be_a_session() { session = true; } // before the first take()
+  // A session's next chunk: waits until the -in folder holds <j>.req or the file `close`. 1: chunk j
+  // is read into `tokens`; 0: the session is closed (`close` is there and <j>.req is not); -1: a
+  // fault, `why` says which, or the chunk's file is malformed. Polls every `poll_ms` milliseconds.
+  int read_chunk(int j, std::vector<uint32_t> &tokens, int poll_ms = 5) {
+    const std::string name = std::to_string(j) + ".req";
+    for (;;) {
+      struct stat is;
+      if (!fstatat(in, name.c_str(), &is, AT_SYMLINK_NOFOLLOW)) {
+        if (!S_ISREG(is.st_mode)) return fault("a session's chunk is no regular file"), -1;
+        if (read_request(in, name, "", tokens) != A_REQUEST) return fault("a session's chunk file is malformed: T + 2 words with r < e <= T"), -1;
+        return 1;
+      }
+      if (errno != ENOENT) return fault("the folder named with -in cannot be read"), -1;
+      if (!fstatat(in, "close", &is, AT_SYMLINK_NOFOLLOW)) return 0;
+      usleep((useconds_t)poll_ms * 1000);
+    }
+  }
+private:
   static constexpr const char *ENDS[4] = {".y", ".tag", ".proof", ".failed"}; // of a response's files in out/
   bool is_answered(const std::string &id) const {
     for (const char *end : ENDS)
@@ -1136,6 +1157,11 @@ private:
   int take_the_folder(std::vector<Request> &taken, int most) {
     if (folder_is_taken) return 0;
     folder_is_taken = true;
+    // A session (-session): `most` slots, none with a request yet; read_chunk() fills them later.
+    if (session) {
+      taken.resize((size_t)most);
+      return most;
+    }
     std::vector<std::string> names;
     {
       char path[64];

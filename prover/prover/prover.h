@@ -48,6 +48,7 @@ struct Prover {
   int argc = 0;
   char **argv = nullptr;
   double process_start = 0;
+  double session_closed_at = 0; // -session: when the file close was found
   Arguments args;
   Policy policy;
   // The service: service.cuh. `spool` is the spool directory (-spool): requests in in/, responses in

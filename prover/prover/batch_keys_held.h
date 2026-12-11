@@ -69,14 +69,14 @@ template <class Derived> inline void held(const uint8_t in_hand[32], const char 
 }
 // Checks the first key. The other arguments must be those given to coin_keys::batch_first_key().
 inline void the_first_key_is(const uint8_t in_hand[32], const uint8_t seed[32], const uint8_t of_the_system[32], const blk::Digest &configuration, uint32_t copies, uint32_t first_live,
-                             const std::vector<coin_keys::Slot> &slots) {
+                             const std::vector<coin_keys::Slot> &slots, bool session = false) {
   held(in_hand, "first key", [&] {
     uint8_t c[32];
     blk::digest_to_bytes(configuration, c);
     std::vector<coins::schedule::SlotWords> list;
     for (const coin_keys::Slot &s : slots) list.push_back(coins::schedule::SlotWords{s.is_request, s.words});
     coins::Key root = words_of(seed), f = words_of(of_the_system);
-    const coins::Key k = coins::schedule::batch_first(root, f, coins::schedule::Octets(c, c + 32), copies, first_live, list);
+    const coins::Key k = coins::schedule::batch_first(root, f, coins::schedule::Octets(c, c + 32), copies, first_live, list, session);
     coins::wipe(root), coins::wipe(f);
     for (coins::schedule::SlotWords &s : list) explicit_bzero(s.words.data(), 4 * s.words.size()); // clients' data
     return k;

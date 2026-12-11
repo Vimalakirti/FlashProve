@@ -145,9 +145,11 @@ inline Digest entry(const Digest &id, const Bytes &name, const Bytes &answers) {
   return in.finish();
 }
 // Leaf tables are numbered 0 to `copies` - 1. `first_live`: the lowest number that batches can use.
-inline Digest batch(const Digest &c, uint32_t copies, uint32_t first_live, const std::vector<Slot> &slots) {
+// `session` (cp_prove -session): the list begins with "a session" in place of "a batch", and every
+// slot is listed as "no request", since no chunk exists when the key is derived.
+inline Digest batch(const Digest &c, uint32_t copies, uint32_t first_live, const std::vector<Slot> &slots, bool session = false) {
   CoinInputs in;
-  title(in, "a batch"), configuration(in, c), number(in, "the prover's revision", PROVER_REVISION), number(in, "copies", copies), number(in, "the first live copy", first_live);
+  title(in, session ? "a session" : "a batch"), configuration(in, c), number(in, "the prover's revision", PROVER_REVISION), number(in, "copies", copies), number(in, "the first live copy", first_live);
   number(in, "slots", slots.size());
   for (const Slot &s : slots) {
     if (!s.is_request) {
@@ -216,8 +218,8 @@ inline CoinKey entry_key(const CoinKey &seed, uint32_t k, const uint8_t of_the_s
   return from(seed, ENTRY, k, of_the_system, lists::entry(id, name, answers));
 }
 inline CoinKey batch_first_key(const CoinKey &seed, const uint8_t of_the_system[32], const Digest &c, uint32_t copies, uint32_t first_live,
-                               const std::vector<Slot> &slots) {
-  return from(seed, BATCH, 0, of_the_system, lists::batch(c, copies, first_live, slots));
+                               const std::vector<Slot> &slots, bool session = false) {
+  return from(seed, BATCH, 0, of_the_system, lists::batch(c, copies, first_live, slots, session));
 }
 // `name`, `answers`: of the batch's leaf table, which cp_prove draws under the first key.
 inline CoinKey batch_process_key(const CoinKey &first_key, const Bytes &name, const Bytes &answers) {

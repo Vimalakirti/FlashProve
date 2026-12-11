@@ -298,7 +298,7 @@ inline int Prover::read_isk() {
     return 2;
   }
   // One batch (-in): its requests are counted now; the set-up sizes memory by their number.
-  if (args.one_batch()) {
+  if (args.one_batch() && !args.session) {
     std::vector<std::string> names;
     std::string odd;
     if (!Spool::requests_in(args.in, names, odd) && !odd.empty()) {
@@ -598,10 +598,11 @@ inline End Prover::begin_the_batch_on_a_leaf() {
     const int slots = args.test_no_requests ? 0 : batch.B; // 0, which no batch has: a test option
     std::vector<coin_keys::Slot> list;
     for (int j = 0; j < slots; j++) list.push_back(coin_keys::Slot{!batch.slot[j].tokens.empty(), batch.slot[j].tokens}); // an empty slot has no tokens
+    // A session's slots are all empty here: its chunks come later (prove_the_batch()).
     blk::CoinKey seed = blk::coin_key_from_bytes(isk_seed);
-    first_key = coin_keys::batch_first_key(seed, rho, frame->fixed().configuration, isk_leaves, isk_first, list);
+    first_key = coin_keys::batch_first_key(seed, rho, frame->fixed().configuration, isk_leaves, isk_first, list, args.session);
     coin_keys::key_bytes(Kbat, first_key); // for the choice of the leaf table, below
-    batch_keys::the_first_key_is(Kbat, isk_seed, rho, frame->fixed().configuration, isk_leaves, isk_first, list);
+    batch_keys::the_first_key_is(Kbat, isk_seed, rho, frame->fixed().configuration, isk_leaves, isk_first, list, args.session);
     blk::wipe(seed);
     for (coin_keys::Slot &s : list) explicit_bzero(s.words.data(), 4 * s.words.size()); // clients' data
   }
@@ -709,7 +710,10 @@ inline End Prover::begin_the_batch_on_a_leaf() {
     batch.coins = chain_coins_of_the_batch(process);
     for (int j = 0; j < batch.B; j++) {
       batch.slot[j].attempt = (uint64_t)j;
-      if (batch.slot[j].state != SlotState::Empty) batch.slot[j].coins = chain_coins_of_a_seat(process, batch.slot[j]);
+      // A session's slots get their generators now, while `process` exists: each chunk that comes
+      // is seated in the next slot (prove_the_batch()); the generators of slots that stay empty
+      // are dropped at the close.
+      if (batch.slot[j].state != SlotState::Empty || args.session) batch.slot[j].coins = chain_coins_of_a_seat(process, batch.slot[j]);
     }
     blk::wipe(process), blk::wipe(first_key);
   }

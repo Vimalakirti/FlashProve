@@ -153,9 +153,9 @@ struct SlotWords {
   std::vector<Word> words;
 };
 inline Key batch_first(const Key& seed, const Key& of_the_system, const Octets& c, Word copies, Word first_live,
-                       const std::vector<SlotWords>& slots) {
+                       const std::vector<SlotWords>& slots, bool session = false) {
   Items l;
-  l.name_alone("a batch");
+  l.name_alone(session ? "a session" : "a batch");
   put_configuration(l, c);
   l.number("the prover's revision", kProverRevision);
   l.number("copies", copies);

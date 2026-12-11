@@ -1,6 +1,8 @@
 # Chunked sessions: proving a long reply chunk by chunk, paying per chunk only for routed experts
 
-Status: design, 2026-12-11. Nothing here is implemented yet. It ports two techniques of the zkMoE
+Status, 2026-12-11: phases 1, 2 and 4 of section 5 are implemented on the branch
+`chunked-sessions` (section 6); phase 3 (KV across chunks, needed for replies longer than T) and
+the hiding of expert identity are designed, not implemented. It ports two techniques of the zkMoE
 prover (session-deferred weight openings, and streamed chunk-by-chunk proving with a committed KV
 cache) to FlashProve's protocol. File references are to this repository unless they name zkMoE.
 
@@ -156,3 +158,55 @@ earlier chunks' keys and values instead of a fixed window.
 Phase 1 and 2 are mostly reuse of existing machinery (class 'A' factors, LIN batches). Phase 3 is
 the large one: a new kind of committed object that outlives its chain, and an attention sub-proof
 over a prefix, in prover, verifier and format alike.
+
+## 6. What is implemented (branch `chunked-sessions`)
+
+| piece | where | tested by |
+|---|---|---|
+| `exr 1`: the routed experts' index is class A on rows only, so each expert fills whole rows of W | committer and prover `common/weight_layout.h`, `head/claims_lib.cuh`; verifier `vf_weights_layout.h`; format 11.5 | `examples/target_small_f2_exr`: commit, prove, verify: YES |
+| `exr 2`: per request the set S of routed experts, sent as plain scalars of each layer segment (`LamM*NE` bits); one hidden zero equation sel_e(rt)(1 - b_e) = 0 per expert; the routed claims' expert factor is zero off S; row passes and their tables only over S | prover `head/stack.cuh` (kS_sparse_bits, kS_maskS, kS_facA), `prover/layer_walk.cuh`, `prover/layer_prove.cuh`, `weights_blocks/block_weights.cuh`; verifier `vf_layers_check.inc`, `vf_layers_plan.inc`, `vf_segments.inc`; frame `blocks/frame/configure.h` (other links may carry plain scalars) | `examples/target_small_f2_exr2`, `target_small_f2_ne256_exr2`: YES; `prover/tests/exr2_sparse_test.sh`: the honest proof is accepted, a proof whose S leaves out an expert in use (test hook `FP_TEST_DROP_EXPERT`) is refused |
+| `cp_prove -session -batch N` with `-in`, `-out`: a session is one batch keyed before any chunk exists (key list "a session", every slot "no request"); chunk j is `<j>.req`, proved (first chain) as soon as it appears; the file `close` starts the shared chain and the second chains | `prover/service.cuh` (prove_the_batch), `prover/isk.cuh`, `prover/spool.h` (read_chunk), `common/coin_keys.h` and `second_writing/schedule_keys.h` (both forms of the key list) | `prover/tests/session_test.sh`: 4 chunks on the small exr 2 kit and 8 on the 256-expert kit, every proof YES with the unchanged `cp_verify` |
+
+Not done, and what it takes:
+
+- **Phase 3, KV across chunks.** Today every chunk is a window of its own T tokens: a session
+  proves N windows under one opening, not one reply of N*T tokens. A chunk's attention must read
+  the earlier chunks' K and V (section 3.3): a committed object that outlives its request (today
+  `ReqMessage::life` must end within the request, `blocks/iop/req.h`), an attention sub-proof with
+  c queries x (p0 + c) keys (a region of full tiles beside today's causal square; argmax index of
+  log2(p0 + c) bits; the IX key's factor), rotary positions p0 + t (the `trope` digest then over
+  the session's length), p0 in the statement, and a verifier that reads a session's proofs in order.
+  Two ways to settle the claims on earlier K, V: pending rows settled LIN-style at the close
+  (cheapest per chunk), or a running re-commitment of the prefix per chunk (simpler, cost grows
+  with the prefix).
+- **Hiding the experts (section 4, Y-lite).** `exr 2` shows S, the set of experts that each
+  request's tokens use per MoE layer, to every holder of the proof.
+- **The SCH stack sumcheck still runs over all NE experts** in `exr 2`: the entries off S are zero
+  but the panels are NE wide. Compacting them to |S| goes with Y-lite's slot space.
+- **Session key without the requests.** The first key no longer hashes the requests' words, so
+  the hedge against repeated system bytes (`prover/batch_keys_held.h`) no longer covers them; the
+  process key stays in memory for the whole session. The known answers of the key schedule
+  (`docs/format/COIN-KEYS.md`, `prover/tests/coin_keys_values.py`) do not list the session form yet.
+- **Not built or run:** the serving build with these changes; the GPU-free tests and audits of the
+  key schedule; Lean (none of `exr` or `-session` is in the Lean verifier or its theorems).
+
+## 7. Measurements (test builds, one H100, synthetic made-up-blocks weights)
+
+`-measure` lines, seconds; the 256-expert kits are `target_small_f2_ne256_exr1/2` (8 layers, 2 MoE
+layers per group, d 512, fe 512, T 64, top-1 routing; S holds 54 to 57 of the 256 experts).
+
+| | NE 32, exr 1 | NE 256, exr 1 | NE 256, exr 2 |
+|---|---|---|---|
+| a request's first chain (`waves`) | 0.504 | 0.576 | 0.591 |
+| of it the SCH sums | 0.019 | 0.048 | 0.049 |
+| the shared walk over all weights (`fold_walk`) | 0.096 | 0.643 | 0.642 |
+
+So at this size the cost that follows the number of experts is mostly the shared walk, which a
+session pays once at its close; exr 2 does not yet lower the first chain (its panels stay NE wide).
+
+Latency after the last chunk, NE 256, exr 2, 8 requests of 64 tokens:
+
+| | one batch (`-in`) | session (`-session -batch 8`, chunks 0.3 s apart) |
+|---|---|---|
+| work after the last request is there | 8 first chains (4.13) + opening: 5.32 from the batch's start to its release | the close alone: 1.35 from the file `close` to the release |
+| each chunk's first chain | - | 0.51 to 0.60, while the next chunk is made |
