@@ -206,8 +206,10 @@ inline Configured configure(const std::vector<std::string> &files, ShapesOf shap
   if (f.identifiers.size() != f.shape.link.size()) return c.refused_ = "the links' identifiers are not one for each link", c;
   if (f.shape.at_start.size() != 1) return c.refused_ = "a request's first message holds one message of masks for its rows on the table", c;
   if (!f.pending_rows) return c.refused_ = "a request leaves no row on the table", c;
-  for (size_t l = 0; l < f.shape.link.size(); ++l)
-    if (f.shape.link[l].plain != (l + 1 == f.shape.link.size() ? 1u : 0u)) return c.refused_ = "the reply is one plain scalar of the last link, and no other link has one", c;
+  // The last link's one plain scalar is the reply. Another link may have plain scalars of its own
+  // (with the parameter file's line exr 2, a layer segment's bits of the request's set of experts:
+  // docs/chunked-sessions-design.md); their form is for that link's sub-verifier to check.
+  if (f.shape.link.empty() || f.shape.link.back().plain != 1u) return c.refused_ = "the reply is one plain scalar of the last link", c;
   if (const char *fault = req_layout_fault(f.codes, f.shape, f.layout)) return c.refused_ = fault, c;
   return c;
 }

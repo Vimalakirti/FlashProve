@@ -25,7 +25,17 @@ struct HFk {
   blk::LookupSize look;
   blk::LayerRounds own;
   std::string where;
-  std::vector<RowJob> job2[2];
+  std::vector<RowJob> job2[3]; // the cut row passes of kind 7, 8 and (with exr) 10
+  std::vector<RowJob> &cut_jobs(int kind) { return job2[kind == 10 ? 2 : kind - 7]; }
+  bool cut_of(int kind) { return (kind == 7 || kind == 8 || kind == 10) && !cut_jobs(kind).empty(); }
+  // With exr 2 (docs/chunked-sessions-design.md, "Sparse routed claims"): sbits[lm NE + e] is 1 if a
+  // token of the request is routed to expert e in the group's MoE layer lm, else 0 (the set S);
+  // notS = 1 - sbits as field elements, the coefficients of the claims that the selector is 0 off S.
+  // Written for each request after the forward pass (k_sparse_bits); null without exr 2.
+  u32 *sbits = nullptr;
+  T *notS = nullptr;
+  std::vector<unsigned char> hbits; // a host copy of sbits: the routed row passes read only S's experts
+  const unsigned char *on() const { return sbits ? hbits.data() : nullptr; }
   gs::Fork GS;
   HiddenTail HT;
   hz::Tree S;

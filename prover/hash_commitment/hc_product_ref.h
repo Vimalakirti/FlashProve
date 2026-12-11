@@ -61,13 +61,14 @@ HD uint64_t join(const int s[LIMBS]) {
 
 // Whether routed_calls() can handle unit u. The unit must store a tensor of the routed experts
 // (kind X = 7, 8 or 10 in layoutW(), prover/common/weight_layout.h) with two bytes per weight. Its
-// groups must be input ('S'), expert ('S') and output ('P'), on adjacent column bits in this order
-// from bit 0. The input's extent and its column window 2^take must be multiples of 256, the length
+// groups must be input ('S'), expert ('S', or with the line exr 'A' on rows only: no column bits)
+// and output ('P'), on adjacent column bits in this order from bit 0. The input's extent and its column window 2^take must be multiples of 256, the length
 // of a block (see RoutedCall).
 template <class Unit> inline bool routed_fits(const Unit &u) {
   if ((u.X != 7 && u.X != 8 && u.X != 10) || u.g.size() != 3) return false;
   const auto &in = u.g[0], &expert = u.g[1], &out = u.g[2];
-  return in.cls == 'S' && expert.cls == 'S' && out.cls == 'P' && in.take >= 8 && in.cb0 == 0 && expert.cb0 == in.take &&
+  const bool rows_only = expert.cls == 'A' && expert.take == 0; // exr: then experts = 1 a rectangle, left = NE
+  return in.cls == 'S' && (expert.cls == 'S' || rows_only) && out.cls == 'P' && in.take >= 8 && in.cb0 == 0 && expert.cb0 == in.take &&
          out.cb0 == in.take + expert.take && u.nlw == 2 && in.R % 256 == 0;
 }
 // One rectangle of a routed tensor [expert][output index][block of 256 inputs], as W stores it.

@@ -426,20 +426,41 @@ inline size_t BlockWeights::row_pass_scratch() const {
   return most;
 }
 inline void BlockWeights::row_pass(int kind, int group, int cut, const T *phi, T *table, void *scratch,
-                                   cudaStream_t stream, int only_layer) const {
+                                   cudaStream_t stream, int only_layer, const unsigned char *on) const {
   const int st = stream_of_kind(kind), experts = st >= 10 ? shape.NE : 1;
   size_t all = 0, before = 0; // input columns of this kind in the group, counted once per expert
   for (int l = group * shape.Lam; l < (group + 1) * shape.Lam; l++)
     if (kind_in_layer(shape, kind, l)) all += (size_t)experts * shape.inputs(st, l);
+  int lm = 0; // the routed tensors' MoE layer in the group, for `on`
   for (int l = group * shape.Lam; l < (group + 1) * shape.Lam; l++) {
     if (!kind_in_layer(shape, kind, l)) continue;
     const Blocks &b = *blocks(st, l);
     const int per_row = b.inputs / 256, run = (int)b.rows >> cut;
-    for (int r = 0; r < (1 << cut) && (only_layer < 0 || only_layer == l); r++)
-      rowpass1_q4k(b.bytes + (size_t)r * run * per_row * block_bytes(b.type), run, per_row, 0, experts * per_row, phi,
-                   table + (before << cut) + r, table + ((all + before) << cut) + r, scratch, stream, b.type,
-                   (int)b.rows, 1 << cut, b.gain, b.scale);
+    for (int r = 0; r < (1 << cut) && (only_layer < 0 || only_layer == l); r++) {
+      if (!on || experts == 1) {
+        rowpass1_q4k(b.bytes + (size_t)r * run * per_row * block_bytes(b.type), run, per_row, 0, experts * per_row, phi,
+                     table + (before << cut) + r, table + ((all + before) << cut) + r, scratch, stream, b.type,
+                     (int)b.rows, 1 << cut, b.gain, b.scale);
+        continue;
+      }
+      // exr 2: one call per run of consecutive experts in the request's set, so that an expert
+      // outside it is never read.
+      for (int e = 0; e < experts;) {
+        if (!on[(size_t)lm * experts + e]) {
+          e++;
+          continue;
+        }
+        int e1 = e;
+        while (e1 < experts && on[(size_t)lm * experts + e1]) e1++;
+        const size_t at = before + (size_t)e * b.inputs;
+        rowpass1_q4k(b.bytes + (size_t)r * run * per_row * block_bytes(b.type), run, per_row, e * per_row,
+                     (e1 - e) * per_row, phi, table + (at << cut) + r, table + ((all + at) << cut) + r, scratch, stream,
+                     b.type, (int)b.rows, 1 << cut, b.gain, b.scale);
+        e = e1;
+      }
+    }
     before += (size_t)experts * b.inputs;
+    if (experts > 1) lm++;
   }
 }
 

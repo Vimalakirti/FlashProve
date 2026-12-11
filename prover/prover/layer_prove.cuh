@@ -62,6 +62,13 @@ inline int Prover::g_commit(int g) {
     if (weight_stream.ends_by_turns) weight_stream.experts_used(weight_stream.end_unit[0]);
   }
   forward_and_counts(g);
+  // exr 2: the request's set S of experts in each MoE layer of the group, from the routing.
+  if (Q.sbits) {
+    gs::kS_sparse_bits<<<1, 1024>>>(K.g.b.es, NT, LamM, NE, Q.sbits, Q.notS);
+    std::vector<u32> h((size_t)LamM * NE);
+    CK(cudaMemcpy(h.data(), Q.sbits, h.size() * sizeof(u32), cudaMemcpyDeviceToHost));
+    Q.hbits.assign(h.begin(), h.end());
+  }
   stage_clock.at(StageClock::Commit);
   if (g == 0) layer_lie_words(NGr);
   layer_lie_cell("cell", g, K.M[K.ad.first].v, K.M[K.ad.first].m * K.M[K.ad.first].k); // test hook
@@ -85,7 +92,7 @@ inline int Prover::g_commit(int g) {
   CK(cudaMemsetAsync(MSG + NSM + Q.door.ns, 0, (NSM - Q.door.ns) * sizeof(T), cudaStreamPerThread));
   slot_counts_begin(MSG);
   Q.S.slot_pads_held(Q.door.ns);
-  ch::host.first(tr, nullptr);
+  ch::host.first(tr, Q.sbits); // exr 2: S's bits, sent unmasked; otherwise nothing
   ch::kept_pads_agree(Q.S, Q.door.ns); // re-derives the mask entries, counts matches at MSG + NSM
   lost_copies_door::strike("slot_pads_later", MSG + NSM, EDEG * Q.door.ns, true); // test hook
   // The value that the merge of the weight claims sends is masked by an entry of the request's
@@ -167,9 +174,9 @@ inline int Prover::g_weight_tables(int g) {
         routed.push_back(&q);
         continue;
       }
-      const bool cut = (q.kind == 7 || q.kind == 8) && !Q.job2[q.kind - 7].empty();
-      weights->row_pass(q.kind, g, cut ? SHg.tG : 0, cut ? Q.GS.phiLow(q.kind) : q.phi, cut ? Q.GS.tab2(q.kind) : q.tab,
-                        row_pass_scratch, cudaStreamPerThread);
+      const bool cut = Q.cut_of(q.kind);
+      weights->row_pass(q.kind, g, cut ? Q.GS.cut(q.kind) : 0, cut ? Q.GS.phiLow(q.kind) : q.phi, cut ? Q.GS.tab2(q.kind) : q.tab,
+                        row_pass_scratch, cudaStreamPerThread, -1, Q.on());
       continue;
     }
     const i8 *cells = weights->cells_in_place(q.kind, g);
@@ -181,8 +188,8 @@ inline int Prover::g_weight_tables(int g) {
         continue;
       }
       make_weight_cells(g, q, p);
-      if ((q.kind == 7 || q.kind == 8) && !(Q.job2[q.kind - 7].empty())) {
-        Q.job2[q.kind - 7][p].run(rsc);
+      if (Q.cut_of(q.kind)) {
+        Q.cut_jobs(q.kind)[p].run(rsc);
       } else {
         q.jobs[p].run(rsc);
       }
@@ -193,10 +200,10 @@ inline int Prover::g_weight_tables(int g) {
     weight_stream.experts_ready(e);
     for (WeightKind *q : routed) {
       if (!weight_stream.holds_kind(e, q->kind)) continue;
-      const bool cut = (q->kind == 7 || q->kind == 8) && !Q.job2[q->kind - 7].empty();
-      weights->row_pass(q->kind, g, cut ? SHg.tG : 0, cut ? Q.GS.phiLow(q->kind) : q->phi,
+      const bool cut = Q.cut_of(q->kind);
+      weights->row_pass(q->kind, g, cut ? Q.GS.cut(q->kind) : 0, cut ? Q.GS.phiLow(q->kind) : q->phi,
                         cut ? Q.GS.tab2(q->kind) : q->tab, row_pass_scratch, cudaStreamPerThread,
-                        weight_stream.layer_of_experts(e));
+                        weight_stream.layer_of_experts(e), Q.on());
     }
     weight_stream.experts_used(e);
   }

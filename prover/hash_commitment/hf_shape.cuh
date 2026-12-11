@@ -59,6 +59,7 @@ int HfShape::from_policy(const PolC &PO) {
   sh.NE = PO["NE"];
   sh.V = eh ? PO["V"] : 0;
   sh.moeMode = (p >= 3 && PO["NE"] > 0) ? 1 : 0;
+  sh.exr = PO.m.count("exr") ? (int)PO["exr"] : 0;
   // If a token index were not entirely in W's column index, the coefficients on W's rows in a
   // request's weight claims would show which tokens the request contains.
   if (eh && (clgW(sh.V) < 1 || clgW(sh.V) > lk)) {

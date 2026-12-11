@@ -34,6 +34,22 @@ auto runForkHidG2 = [&](u64 g) {
   F.G_ = "G" + std::to_string(g) + ":";
   F.trees = hp.Fp.trees;
   fillL(F);
+  /* With exr 2 the segment begins with LamM NE plain scalars, sent unmasked before its first
+   * commitments: sb[lm NE + e] is 1 if expert e of the group's MoE layer lm is in the request's
+   * set S of experts, else 0 (docs/chunked-sessions-design.md, "Sparse routed claims"). The
+   * selector's entries outside S are claimed to be 0 at rt, and the routed experts' weight claims
+   * have the factor 0 on every expert outside S. */
+  vector<u8> sb;
+  {
+    const std::vector<blk::E> &plain = currentSegment->check->frame().plain();
+    const size_t want = EXR == 2 && p3 ? (size_t)LamM * NE : 0;
+    if (plain.size() != want) refuse(F.G_ + "plan-sparse");
+    for (const blk::E &v : plain) {
+      if (v.c[1].v || v.c[2].v || v.c[0].v > 1) refuse(F.G_ + "header-sparse");
+      sb.push_back((u8)v.c[0].v);
+    }
+  }
+  auto inS = [&](u64 lm, u64 e) { return sb.empty() || sb[lm * NE + e]; };
   Tail2 T2 = hp.Tp;
   HTailF2 tl = hp.tl;
   const u32 iU3 = (u32)tl.ix.U[2]; // U3's index in F.trees; a layer sub-proof has no U1 or U2
@@ -861,6 +877,23 @@ auto runForkHidG2 = [&](u64 g) {
       for (u64 xh = 0; xh < G.o; xh++) x.HV.push_back(e[s.pos[x0 + (xh << G.z)] >> G.z]);
       return x;
     };
+    // With exr the expert's index is class A on rows only: its factor is the NE values
+    // AV[e] = prod_(b < wtot) eq(rs[lo0 + b], bit b of e), the same values that facRs gives.
+    auto facAr = [&](const WsGrp &G, int lo0, int wtot) {
+      WsFac x;
+      vector<Ex> z(wtot);
+      for (int v = 0; v < wtot; v++) z[v] = st.rs[lo0 + wtot - 1 - v];
+      x.AV = eqTab(z.data(), wtot);
+      x.AV.resize(G.R);
+      return x;
+    };
+    // The same with exr 2, 0 on each expert outside S of MoE layer lm.
+    auto facArS = [&](const WsGrp &G, int lo0, int wtot, u64 lm) {
+      WsFac x = facAr(G, lo0, wtot);
+      for (u64 e = 0; e < G.R; e++)
+        if (!inS(lm, e)) x.AV[e] = eZ();
+      return x;
+    };
     auto claim = [&](u32 X, u64 lam, std::function<WsFac(const WsGrp &)> fac) {
       auto it = uiOf.find({X, (u32)(g * Lam + lam)});
       if (it == uiOf.end()) refuse(F.G_ + "internal-claim-unit");
@@ -926,7 +959,7 @@ auto runForkHidG2 = [&](u64 g) {
                               : 10u,
                   2 * lm + 1, [&](const WsGrp &G) {
                     return !strcmp(G.name, "kk")  ? facRs(G, 0, wk)
-                           : !strcmp(G.name, "e") ? facRs(G, wk, le_)
+                           : !strcmp(G.name, "e") ? (G.cls == 'A' ? facArS(G, wk, le_, lm) : facRs(G, wk, le_))
                                                   : facEw(G, sn, sn == "D" ? 0 : fe);
                   });
           }
@@ -1090,6 +1123,12 @@ auto runForkHidG2 = [&](u64 g) {
         for (u64 lm = 0; lm < LamM; lm++) F.lin(affSlot(sSc + (u32)lm) - shA("sc", "rt", lm, 0));
         for (u64 lm = 0; lm < LamM; lm++)
           for (u64 e = 0; e < NE; e++) F.lin(affSlot(sSel + (u32)(lm * NE + e)) - shA("sel", "rt", lm, e));
+        // exr 2: the selector's value at rt is 0 for each expert outside S (a zero form for an
+        // expert in S, which still takes its place in the claims' count).
+        if (EXR == 2)
+          for (u64 lm = 0; lm < LamM; lm++)
+            for (u64 e = 0; e < NE; e++)
+              F.lin(affSlot(sSel + (u32)(lm * NE + e)) * (inS(lm, e) ? eZ() : eO()));
       }
     }
     // The product layers for hh = s u ("sl and u" in section names). Their end values: -s, -u.

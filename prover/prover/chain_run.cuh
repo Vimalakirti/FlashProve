@@ -188,12 +188,16 @@ public:
         }
         break;
       }
+    // The link's plain scalars, as many as its shape has (the next token in the head's; with exr 2
+    // the bits of the set of experts in a layer segment's), from the u32 words at `word`.
     std::vector<blk::E> plain;
-    if (word) {
-      u32 w = 0;
-      CK(cudaMemcpyAsync(&w, word, sizeof w, cudaMemcpyDeviceToHost, stream_));
+    const size_t np = fixed_.shape.link[link].plain;
+    BLK_REQUIRE(!np || word, "the chain: a link with plain scalars was given no words");
+    if (np) {
+      std::vector<u32> w(np);
+      CK(cudaMemcpyAsync(w.data(), word, np * sizeof(u32), cudaMemcpyDeviceToHost, stream_));
       CK(cudaStreamSynchronize(stream_));
-      plain.push_back(blk::E::from(blk::from_u64(w)));
+      for (u32 x : w) plain.push_back(blk::E::from(blk::from_u64(x)));
     }
     std::vector<blk::TableId> laid;
     {

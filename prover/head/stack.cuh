@@ -40,6 +40,9 @@ struct TenG {
 struct Shape {
   int Lam = 1, LamM = 0, mo = 0, d = 0, dq = 0, dkv = 0, dh = 0, H = 0, Gk = 0, f = 0, fe = 0, NE = 0, lkW = 0, L = 0,
       V = 0;
+  // exr: the parameter file's line exr, or 0 (prover/common/weight_layout.h, ShapeW::exr). With it
+  // the routed experts' index has no column bits, and their claims' tables come from the cells.
+  int exr = 0;
 };
 struct VD {
   const T *p[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -250,6 +253,38 @@ __global__ void kS_cut(const T *tab2, size_t n, int t, const T *pt, T *tab) {
     tab[r] = a;
   }
 }
+// AV[x] = prod_(b < nb) eq(p[b], bit b of x), x < n: a class-'A' factor from a point whose
+// coordinate b belongs to index bit b (the expert's factor with exr). With bits (exr 2), AV[x] is
+// 0 where bits[x] is 0: an expert outside the request's set S.
+__global__ void kS_facA(const T *p, int nb, size_t n, const u32 *bits, T *AV) {
+  GRID_LOOP(x, n) {
+    T r = F::one();
+    for (int b = 0; b < nb; b++) r = F::mul(r, kG_eq1(p[b], (x >> b) & 1));
+    AV[x] = bits && !bits[x] ? F::zero() : r;
+  }
+}
+// exr 2: bits[lm NE + e] = 1 if some token t has es[lm NT + t] = e, else 0; notS = 1 - bits. An es
+// outside 0 .. NE - 1 is skipped (the forward pass flags it). One block.
+__global__ void kS_sparse_bits(const int *es, int NT, int LamM, int NE, u32 *bits, T *notS) {
+  const int n = LamM * NE;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) bits[i] = 0;
+  __syncthreads();
+  for (int i = threadIdx.x; i < LamM * NT; i += blockDim.x) {
+    const int lm = i / NT, e = es[i];
+    if (e >= 0 && e < NE) bits[lm * NE + e] = 1;
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < n; i += blockDim.x) notS[i] = bits[i] ? F::zero() : F::one();
+}
+// exr 2: zeroes the entries of experts outside S in a routed kind's table, laid out
+// [limb][lm][e][k] with nk entries k (n entries in all).
+__global__ void kS_maskS(T *tab, size_t n, int nk, int NE, int LamM, const u32 *bits) {
+  GRID_LOOP(i, n) {
+    const size_t r = i / (size_t)nk;
+    const int e = (int)(r % NE), lm = (int)((r / NE) % LamM);
+    if (!bits[(size_t)lm * NE + e]) tab[i] = F::zero();
+  }
+}
 __global__ void kS_join(const T *lo, const T *hi, size_t n, T *o) {
   GRID_LOOP(i, n) o[i] = F::add(lo[i], F::mul(hi[i], F::small(256)));
 }
@@ -305,11 +340,12 @@ struct Shared {
   CMap M[14];
   CMap MTgr, MTdr, MTe;
   T *phiE2 = nullptr, *beRaw = nullptr, *tabE = nullptr;
-  int tE = 0, tG = 0, lamMax = 0, nclMax = 0;
+  // tG, tD: the column bits of x in kind 7 (and 8) and, with exr, in kind 10: the row passes' cut.
+  int tE = 0, tG = 0, tD = 0, lamMax = 0, nclMax = 0;
   size_t K = 0;
   CSumcheck SC;
   CEnd Z;
-  T *As = nullptr, *Bs = nullptr, *Bk = nullptr, *tab2[2] = {nullptr, nullptr}, *phiL[2] = {nullptr, nullptr},
+  T *As = nullptr, *Bs = nullptr, *Bk = nullptr, *tab2[3] = {nullptr, nullptr, nullptr}, *phiL[3] = {nullptr, nullptr, nullptr},
     *R2j = nullptr, *one = nullptr;
   // Cells in one limb of one layer's weight of kind X; 0 for kind 9 (sized in limb()), 12 and 13.
   size_t U(int X) const {
@@ -415,10 +451,24 @@ struct Shared {
       mk(5, 5, {c_grp("kk", d, 'L', fe), c_grp("x", fe, 'H', 1)}, true);
       mk(12, 9, {c_grp("kk", fe, 'L', d), c_grp("x", d, 'H', 1)}, true);
       mk(11, 11, {c_grp("kk", d, 'L', NE), c_grp("x", NE, 'H', 1)}, true);
-      mk(7, 7, {c_grp("kk", d, 'L', fe), c_grp("e", NE, 'L', d * fe), c_grp("x", fe, 'H', 1)}, false);
-      mk(10, 10, {c_grp("kk", fe, 'L', d), c_grp("e", NE, 'L', fe * d), c_grp("x", d, 'H', 1)}, false);
+      // With exr the expert's index is class 'A' on rows only (CGrp::ro), so x takes the column
+      // bits that e took without it: the row passes of kind 7, 8 and 10 are cut at x's column
+      // bits (tG, tD), and the routed claims' tables come from them (mode 1).
+      auto eG = [&](size_t stride) {
+        CGrp q = c_grp("e", NE, s.exr ? 'A' : 'L', stride);
+        q.ro = s.exr != 0;
+        return q;
+      };
+      mk(7, 7, {c_grp("kk", d, 'L', fe), eG(d * fe), c_grp("x", fe, 'H', 1)}, false);
+      mk(10, 10, {c_grp("kk", fe, 'L', d), eG(fe * d), c_grp("x", d, 'H', 1)}, false);
       tG = M[7].u.g[2].take;
-      if (M[10].u.g[2].take) {
+      tD = s.exr ? M[10].u.g[2].take : 0;
+      if (s.exr && ((tG && (fe >> c_tz(fe)) != 1) || (tD && (d >> c_tz(d)) != 1))) {
+        printf("policy: with the line exr, this prover cuts a routed row pass only where the cut index (fe for kinds 7 and "
+               "8, d for kind 10) is a power of two\n");
+        exit(2);
+      }
+      if (!s.exr && M[10].u.g[2].take) {
         printf("policy: lkW = %d is too large for this mixture-of-experts model: log2(expert width fe) + log2(expert "
                "count NE) must be at least lkW\n",
                s.lkW);
@@ -427,20 +477,24 @@ struct Shared {
       CUnit t;
       t.X = 7;
       t.nlw = 2;
-      t.g = {c_grp("kk", d, 'L', (size_t)1 << tG), c_grp("e", NE, 'L', d << tG), c_grp("x'", (size_t)1 << tG, 'H', 1)};
+      t.g = {c_grp("kk", d, 'L', (size_t)1 << tG), eG(d << tG), c_grp("x'", (size_t)1 << tG, 'H', 1)};
       t.lay(s.lkW);
       MTgr.setup(t);
       CUnit t2;
       t2.X = 10;
       t2.nlw = 2;
-      t2.g = {c_grp("kk", fe, 'L', 1), c_grp("e", NE, 'L', fe), c_grp("x'", 1, 'H', 1)};
+      t2.g = {c_grp("kk", fe, 'L', (size_t)1 << tD), eG(fe << tD), c_grp("x'", (size_t)1 << tD, 'H', 1)};
       t2.lay(s.lkW);
       MTdr.setup(t2);
       for (int q = 0; q < 2; q++) {
         tab2[q] = dalC<T>(((size_t)2 * s.LamM * NE * d) << tG);
         phiL[q] = dalC<T>(fe >> tG);
       }
-      R2j = dalC<T>(std::max((NE * d) << tG, NE * fe));
+      if (s.exr) {
+        tab2[2] = dalC<T>(((size_t)2 * s.LamM * NE * fe) << tD);
+        phiL[2] = dalC<T>(d >> tD);
+      }
+      R2j = dalC<T>(std::max((NE * d) << tG, (NE * fe) << tD));
     }
     {
       CUnit e;
@@ -555,6 +609,10 @@ struct Blk {
 // Main calls, in order: setup(), walk10(), walk11(); in a proof run_stack(), run_merge(), member().
 struct Fork { // one layer sub-proof's state for SCH, its weight claims and their merge
   Shared *SH = nullptr;
+  // exr 2: the request's set S of experts, NE bits per MoE layer of the group (HFk::sbits,
+  // prover/prover/layer_fork.h); null otherwise. Off S the tri panels' tables are 0 and the
+  // routed claims' expert factor is 0.
+  const u32 *sbits = nullptr;
   In in;
   Shape s;
   std::vector<Blk> bl;
@@ -1019,10 +1077,16 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
       facX(c.d.f[u.g.size() - 1], sg, x0, R);
       if (b.tri) {
         const CGrp &e = u.g[1];
-        HE_[a] = dalC<T>(1);
-        PE_[a] = dalC<T>(e.z + 1);
-        c.d.f[1].HV = HE_[a];
-        c.d.f[1].pt = PE_[a];
+        if (s.exr) { // the expert's factor is class 'A': its NE values (kS_facA in run_merge)
+          HE_[a] = dalC<T>(NE);
+          PE_[a] = nullptr;
+          c.d.f[1].AV = HE_[a];
+        } else {
+          HE_[a] = dalC<T>(1);
+          PE_[a] = dalC<T>(e.z + 1);
+          c.d.f[1].HV = HE_[a];
+          c.d.f[1].pt = PE_[a];
+        }
         c.mode = 1;
         c.tab = SH->R2j;
         c.mapT = X == 10 ? &SH->MTdr : &SH->MTgr;
@@ -1132,8 +1196,12 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
     const int n = nAt - nAtStack;
     if (n > 0) kS_at<<<(n + 63) / 64, 64>>>(dAt + nAtStack, n);
   }
-  T *phiLow(int kind) { return SH->phiL[kind - 7]; }
-  T *tab2(int kind) { return SH->tab2[kind - 7]; }
+  T *phiLow(int kind) { return SH->phiL[kind == 10 ? 2 : kind - 7]; }
+  T *tab2(int kind) { return SH->tab2[kind == 10 ? 2 : kind - 7]; }
+  // The cut of kind 7, 8 or 10's row pass: x's column bits. Kind 10 is cut only with exr.
+  int cut(int kind) const { return kind == 10 ? SH->tD : SH->tG; }
+  // Whether kind's tri panel reads its table through a cut (phiLow, tab2, kS_cut).
+  bool cuts(int kind) const { return kind == 7 || kind == 8 || (kind == 10 && s.exr); }
   /* Call after the points in.zj are drawn. Fills phiLow for kind 7 and kind 8 (panels "TG", "TU").
    * The caller's row passes read phiLow to fill tab2, from which `post_rows` fills in.tabw. */
   void pre_rows() {
@@ -1141,9 +1209,10 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
     at_before_run();
     for (int a = 0; a < NCL; a++) {
       const Blk &b = bl[clBI[a].first];
-      if (!b.tri || b.kind == 10 || b.lamM) continue;
+      if (!b.tri || !cuts(b.kind) || b.lamM) continue;
       const CFacD &x = cl[a].d.f[2];
-      kS_low<<<grid_blocks((size_t)s.fe >> SH->tG), 256>>>(x.HV, x.pt, x.z, x.z - SH->tG, phiLow(b.kind));
+      const size_t R = b.kind == 10 ? s.d : s.fe;
+      kS_low<<<grid_blocks(R >> cut(b.kind)), 256>>>(x.HV, x.pt, x.z, x.z - cut(b.kind), phiLow(b.kind));
     }
   }
   // phiE(q) is valid only after preE(), which fills it if NV > iE(). Both buffers: see struct In.
@@ -1159,10 +1228,16 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
     if (!s.mo) return;
     for (int a = 0; a < NCL; a++) {
       const Blk &b = bl[clBI[a].first];
-      if (!b.tri || b.kind == 10 || b.lamM) continue;
+      if (!b.tri || !cuts(b.kind) || b.lamM) continue;
       const size_t n = in.ntab[b.kind];
-      kS_cut<<<grid_blocks(n), 256>>>(tab2(b.kind), n, SH->tG, cl[a].d.f[2].pt, in.tabw[b.kind]);
+      kS_cut<<<grid_blocks(n), 256>>>(tab2(b.kind), n, cut(b.kind), cl[a].d.f[2].pt, in.tabw[b.kind]);
     }
+    // exr 2: the tri panels read B = 0 for each expert outside S (their A is 0 there too, as the
+    // selector is): so the panel's end value is a claim on the experts of S only.
+    if (sbits)
+      for (int k : {7, 8, 10})
+        if (in.tabw[k])
+          kS_maskS<<<grid_blocks(in.ntab[k]), 256>>>(in.tabw[k], in.ntab[k], k == 10 ? s.fe : s.d, s.NE, s.LamM, sbits);
   }
   // Runs SCH on the transcript tr (`Tr`: prover/hiding/transcript.cuh): draws om, builds As and Bs,
   // runs the rounds, shows the end values A0 | uv | B0 | v (kS_end). Then uv[0] is H1, uv[1 + lamM]
@@ -1267,7 +1342,11 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
       const CUnit &u = cl[a].map->u;
       const CGrp &k = u.g[u.X == 0 ? 2 : 0];
       kG_facE<<<1, 64>>>(rs, b.wy, k.z, (int)(k.R >> k.z), HK[a], PK[a]);
-      if (b.tri) kG_facE<<<1, 64>>>(rs + b.wy, b.wi, u.g[1].z, 1, HE_[a], PE_[a]);
+      if (b.tri && s.exr)
+        kS_facA<<<grid_blocks(s.NE), 256>>>(rs + b.wy, b.wi, s.NE, sbits ? sbits + (size_t)b.lamM * s.NE : nullptr,
+                                            HE_[a]);
+      else if (b.tri)
+        kG_facE<<<1, 64>>>(rs + b.wy, b.wi, u.g[1].z, 1, HE_[a], PE_[a]);
     }
     H.Z.cl = cl;
     H.Z.NCL = NV;
@@ -1276,10 +1355,11 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
       if (cl[a].mode != 1) continue;
       if (a < NCL) {
         const Blk &b = bl[clBI[a].first];
-        if (b.kind == 10)
+        if (!cuts(b.kind))
           kS_join<<<grid_blocks((size_t)b.ni * b.sB), 256>>>(b.lo[0], b.hi[0], (size_t)b.ni * b.sB, H.R2j);
         else {
-          const size_t n = ((size_t)b.ni * b.sB) << H.tG, n1 = (in.ntab[b.kind] / 2) << H.tG;
+          const int t = cut(b.kind);
+          const size_t n = ((size_t)b.ni * b.sB) << t, n1 = (in.ntab[b.kind] / 2) << t;
           kS_join<<<grid_blocks(n), 256>>>(tab2(b.kind) + b.lamM * n, tab2(b.kind) + n1 + b.lamM * n, n, H.R2j);
         }
       }

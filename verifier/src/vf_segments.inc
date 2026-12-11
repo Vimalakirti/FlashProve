@@ -178,6 +178,11 @@ auto buildLinksH = [&]() -> bool {
   if (const char *fault = blk::layout_read(*layoutP, lines)) refuseWhyH("plan-layout", fault);
   if (const char *fault = blk::req_frame(declared, lines, PS.frame.answers, subH.request, layoutH)) refuseWhyH("plan-layout", fault);
   subH.request.link.back().plain = 1; // one unmasked scalar: the next token
+  // exr 2: each layer segment G_g begins with LamM NE unmasked scalars, the bits of the request's
+  // set of experts (vf_layers_check.inc, runForkHidG2).
+  if (EXR == 2 && p3)
+    for (size_t l = 0; l < linksH.size(); l++)
+      if (linksH[l].kind == 0) subH.request.link[l].plain = (size_t)LamM * NE;
   subH.open_rows.assign(NL, 1);       // a sub-proof ends in one equation
   subH.plan = [&](blk::Plan &p, size_t link, unsigned moment) { (*linksH.at(link).rounds)(p, moment); };
   size_t onTable = 0;
@@ -298,7 +303,7 @@ auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::
       for (auto &Y : linksH) rows += Y.fv;
       if (V.st.masks(out.index_masks).left() < rows + (rows > 1 ? blk::batt_masks(V.ch.get(x.lin.shape).k_col()) : 0)) refuse("plan-mask-row");
     }
-    if (check.frame().plain().size() != (X.kind == 2 ? 1u : 0u)) refuse("plan-head");
+    if (X.kind != 0 && check.frame().plain().size() != (X.kind == 2 ? 1u : 0u)) refuse("plan-head"); // G_g: runForkHidG2
     if (X.kind == 2) out.reply = check.frame().plain()[0], out.replied = true;
     LinkCtx C;
     C.check = &check;

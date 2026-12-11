@@ -139,7 +139,7 @@ struct BlockWeights : Weights {
   void write_planes(int stream, int layer, int expert, i8 *w0, i8 *w1, cudaStream_t s) const;
   void bind(ForwardPass &forward) const override;
   void row_pass(int kind, int group, int cut, const T *phi, T *table, void *scratch, cudaStream_t stream,
-                int only_layer = -1) const override;
+                int only_layer = -1, const unsigned char *on = nullptr) const override;
   size_t row_pass_scratch() const override;
 
 private:

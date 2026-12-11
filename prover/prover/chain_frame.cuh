@@ -57,6 +57,9 @@ inline blk::Shapes Prover::chain_shapes(const std::vector<std::string> &files, c
   blk::Shapes s;
   if (const char *fault = chain.links_from(files.at(1), par.answers)) return s.refused = "plan-layout: " + layout_beside(args.policy) + ": " + fault, s;
   chain.fixed.shape.link.back().plain = 1; // the next token is sent in its own round, before the head's first prover message
+  // exr 2: each layer segment G_g sends the bits of the request's set of experts first (HFk::sbits).
+  if (policy.value("exr") == 2 && mo)
+    for (int g = 0; g < NGr; g++) chain.fixed.shape.link[(size_t)chain.layer(g)].plain = (size_t)LamM * NE;
   s.sub.request = chain.fixed.shape;
   s.sub.open_rows.assign((size_t)chain.links(), 1); // a sub-proof ends in one linear claim (`row`)
   // One pending claim (`pending_rows`) on the weight table per layer sub-proof, one for the head.

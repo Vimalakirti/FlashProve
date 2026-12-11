@@ -19,6 +19,9 @@ struct GrpW {
   char cls = 'S';
   int z = 0, take = 0, cb0 = 0;
   size_t left = 1;
+  // ro: a class-'A' index that takes no column bits, whatever is left (the routed experts' index
+  // with the parameter file's line exr: docs/format/11-5-weights-in-the-table.md).
+  bool ro = false;
 };
 // A unit: one layer's tensors of kind X, or the embedding or output head (listed by
 // unit_tensors(), prover/weights_commitment/fold_source.cuh). nlw: base-256 digits per weight.
@@ -35,6 +38,9 @@ struct ShapeW {
   int moeMode = 1; // 1: odd layers are MoE layers; 0: no MoE layer
   int L = 0;
   size_t d = 0, dh = 0, hdR = 64, dkv = 0, dq = 0, f = 0, fe = 0, NE = 0, V = 0;
+  // exr: the parameter file's optional line exr (0 if absent). Nonzero: the routed experts' index
+  // takes no column bits, so each expert's weights fill whole rows of W.
+  int exr = 0;
 };
 // W's layout, as layoutW() returns it: k = 2^lk columns, the units U, and the row counts m0 and
 // mW (defined at layoutW()).
@@ -64,7 +70,7 @@ static void lay_unitW(UnitW &u, int lk) {
     g.cb0 = cb;
     if (g.cls == 'A') {
       const int b = clgW(g.R);
-      if (b <= left) g.take = b;
+      if (b <= left && !g.ro) g.take = b;
       g.left = g.take || g.R == 1 ? 1 : g.R;
       if (g.R == 1) g.take = 0;
     } else {
@@ -105,6 +111,9 @@ static LayW layoutW(const ShapeW &s, int lk, int Dd, int rR = 2, int eh = 1) {
     g.cls = c;
     return g;
   };
+  // The routed experts' index: class 'S', or with exr class 'A' on rows only.
+  GrpW E = G("e", s.NE, s.exr ? 'A' : 'S');
+  E.ro = s.exr != 0;
   for (int l = 0; l < s.L; l++) {
     const bool M = s.moeMode && moeW(l);
     add(0, l, 2, {G("hd", s.hdR, 'A'), G("cd", s.dh, 'A'), G("kk", s.d, 'S')});
@@ -116,12 +125,12 @@ static LayW layoutW(const ShapeW &s, int lk, int Dd, int rR = 2, int eh = 1) {
     } else {
       add(5, l, 2, {G("kk", s.d, 'S'), G("x", s.fe, 'P')});
       add(6, l, 2, {G("kk", s.d, 'S'), G("x", s.fe, 'P')});
-      add(7, l, 2, {G("kk", s.d, 'S'), G("e", s.NE, 'S'), G("x", s.fe, 'P')});
-      add(8, l, 2, {G("kk", s.d, 'S'), G("e", s.NE, 'S'), G("x", s.fe, 'P')});
+      add(7, l, 2, {G("kk", s.d, 'S'), E, G("x", s.fe, 'P')});
+      add(8, l, 2, {G("kk", s.d, 'S'), E, G("x", s.fe, 'P')});
     }
     add(9, l, 2, {G("kk", M ? s.fe : s.f, 'S'), G("x", s.d, 'P')});
     if (M) {
-      add(10, l, 2, {G("kk", s.fe, 'S'), G("e", s.NE, 'S'), G("x", s.d, 'P')});
+      add(10, l, 2, {G("kk", s.fe, 'S'), E, G("x", s.d, 'P')});
       add(11, l, 2, {G("kk", s.d, 'S'), G("x", s.NE, 'P')});
     }
   }

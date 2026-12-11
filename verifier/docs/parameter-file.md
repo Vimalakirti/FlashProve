@@ -234,6 +234,7 @@ Behind `F`, in this order; each may be absent.
 | `eg`, `smax` | the gate table's input resolution and bound | 4 to 7, absent 8; 2047, 1023, 511 or 255, absent 4095 (`policy-gate-table`) |
 | `rcl`, `gcl` | clamp the router's logits; the key of the gate table | 1 (`policy-rcl`, `policy-gcl`); only with experts |
 | `xl` | five limbs for a value of the residual stream | 5; absent means 4 (`policy-xl`) |
+| `exr` | each routed expert's weights in whole rows of W (`docs/format/11-5-weights-in-the-table.md`); 2 also proves the routed experts' claims over the experts that the request uses (`docs/chunked-sessions-design.md`). After `xl`; needs experts | 1 or 2 (`policy-exr`) |
 | `tsilu0`..`7`, `tsig0`..`7`, `trope0`..`7`, `texp0`..`7` | the digests of the four public tables, one word a line | all 32, one directly behind the other, or none; only with `NE` above 0 (`policy-tables`) |
 
 ### 10. Call lines

@@ -60,6 +60,13 @@ number and the row's number.
 | 12 | embedding | (v, V, A), (x, d, high) | 4 | once, after the layers |
 | 13 | output head | (x, V, A), (kk, d, low) | 2 | once, after the embedding |
 
+*With the optional line exr* (value 1 or 2; docs/chunked-sessions-design.md): in the kinds 7, 8 and
+10 the group e is (e, NE, A, rows only) instead of (e, NE, low). A rows-only group takes t = 0
+column bits whatever is left (see "Column bits"), so its whole index goes to the rows: each routed
+expert's weights fill whole rows of W, and a claim on a set of experts names no other expert's
+rows. The groups' order, and so every index's place in the digit position below, stays as in the
+table. Without the line, the units are as in the table.
+
 *The order of the units.* For l = 0, .., L - 1: the kinds 0, 1, 2; then 3, 4, 9 in a layer without
 experts, or 5, 6, 7, 8, 9, 10, 11 in a layer with experts. After the layers come 12 and 13. The
 kinds 12 and 13 count as layer L. The extent 64 of hd is a constant.
@@ -72,7 +79,8 @@ group:
 
 - Classes low and high: write M = o 2^z with o odd. The group takes t = min(z, left) bits.
 - Class A: the group takes t = clog2(M) bits if that is not above left, and t = 0 otherwise. With t
-  above 0 its whole index goes to the columns.
+  above 0 its whole index goes to the columns. A rows-only group of class A (the line exr) takes
+  t = 0.
 - The group's bits are the column bits cb0, .., cb0 + t - 1, with cb0 = cb. Then left becomes left -
   t and cb becomes cb + t.
 - What the group leaves to the rows is lambda = M / 2^t for the classes low and high. For class A it

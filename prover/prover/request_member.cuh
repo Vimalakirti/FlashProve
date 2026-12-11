@@ -169,7 +169,7 @@ static inline blk::TensorRow member_row_of_words(const wrows::LayW &Y, const blk
 static inline wrows::LayW member_layout_of_W(const gs::Shape &g, int D) {
   wrows::ShapeW sh;
   sh.moeMode = g.mo, sh.L = g.L, sh.d = (size_t)g.d, sh.dh = (size_t)g.dh, sh.dkv = (size_t)g.dkv, sh.dq = (size_t)g.dq, sh.f = (size_t)g.f, sh.fe = (size_t)g.fe,
-  sh.NE = (size_t)g.NE, sh.V = (size_t)g.V;
+  sh.NE = (size_t)g.NE, sh.V = (size_t)g.V, sh.exr = g.exr;
   return wrows::layoutW(sh, g.lkW, D, 0, g.V ? 1 : 0);
 }
 // The shape of the lookups in the committer's range proof (WF), computed from that layout by the

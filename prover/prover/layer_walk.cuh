@@ -401,8 +401,20 @@ inline int Prover::g_walk_relations(int g) {
     };
     if (mo) {
       for (int lm = 0; lm < LamM; lm++) W.lin(W.shown(R, j++) - cell(L.t[X_sc], lm, 0));
+      const size_t jSel = j;
       for (int lm = 0; lm < LamM; lm++)
         for (int e = 0; e < NE; e++) W.lin(W.shown(R, j++) - cell(L.t[X_sel], lm, e));
+      // exr 2: the selector's value at rt is 0 for each expert outside S. One claim per (lm, e),
+      // with the coefficient notS, 0 for an expert in S, so that their number is fixed.
+      if (policy.value("exr") == 2) {
+        if (!Q.sbits) {
+          Q.sbits = dalC<u32>((size_t)LamM * NE);
+          Q.notS = dalC<T>((size_t)LamM * NE);
+        }
+        for (int lm = 0; lm < LamM; lm++)
+          for (int e = 0; e < NE; e++)
+            W.lin(W.shown(R, jSel + (size_t)lm * NE + e) * Sy(Q.notS + (size_t)lm * NE + e));
+      }
     }
   }
   // The batched sumcheck (`stack`) is registered here: the product layers below start from its end
@@ -733,6 +745,7 @@ inline int Prover::g_walk_stack(int g) {
     s8.fe = fe;
     s8.NE = NE;
     s8.lkW = lkW;
+    s8.exr = (int)policy.value("exr");
     s8.L = Lr;
     s8.V = Vv;
     gs::Fork P;
@@ -745,6 +758,7 @@ inline int Prover::g_walk_stack(int g) {
     fork_memory.of_a_request.push_back({SHg.Z.fv, sizeof(T)});
   }
   Q.GS.setup(SHg, gin);
+  Q.GS.sbits = Q.sbits; // exr 2, else null
   // fvp = fv + beta c: that value under its mask c; the proof sends it. With fv it would reveal c.
   fork_memory.of_a_request.push_back({Q.GS.fvp, sizeof(T)});
   if (Q.GS.lam_s != Q.lamS || Q.GS.nshown() != Q.nEndS || Q.GS.NV != Q.NV) {
@@ -782,18 +796,19 @@ inline int Prover::g_walk_end(int g) {
   }
   if (mo) {
     for (auto &w : K.wk) {
-      if (w.kind == 7 || w.kind == 8) {
+      if (w.kind == 7 || w.kind == 8 || (w.kind == 10 && SHg.s.exr)) {
         for (int p = 0; p < w.lm.n; p++) {
           RowJob j;
           j.N = 1;
           j.src = slab;
-          j.L = (size_t)fe >> SHg.tG;
-          j.rows = (w.ntab / w.lm.n) << SHg.tG;
+          const int t = Q.GS.cut(w.kind);
+          j.L = (size_t)(w.kind == 10 ? d : fe) >> t;
+          j.rows = (w.ntab / w.lm.n) << t;
           j.phi[0] = Q.GS.phiLow(w.kind);
           j.out[0] = Q.GS.tab2(w.kind) + (size_t)p * j.rows;
           j.prep();
           rscB = std::max(rscB, j.scratch());
-          Q.job2[w.kind - 7].push_back(j);
+          Q.cut_jobs(w.kind).push_back(j);
         }
       }
     }

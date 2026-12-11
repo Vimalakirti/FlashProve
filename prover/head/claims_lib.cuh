@@ -57,6 +57,8 @@ struct CGrp {
   size_t stride = 0; // cells of the prover's storage from one index value to the next
   int z = 0, take = 0, cb0 = 0;
   size_t left = 1;
+  // ro: class 'A' that takes no column bits (GrpW::ro, prover/common/weight_layout.h).
+  bool ro = false;
   // The index value with column part col and row part lf.
   size_t index(size_t col, size_t lf) const {
     if (cls == 'A') return take ? col : lf;
@@ -87,7 +89,7 @@ struct CUnit {
       q.cb0 = cb;
       if (q.cls == 'A') {
         const int b = c_clg(q.R);
-        if (b <= left) q.take = b;
+        if (b <= left && !q.ro) q.take = b;
         if (q.R == 1) q.take = 0;
         q.left = q.take || q.R == 1 ? 1 : q.R;
       } else {

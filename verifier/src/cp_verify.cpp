@@ -191,6 +191,9 @@ static int RCL = 0;
 // key is gw = g0 + 256 gh, g0 its balanced low byte; the table is read at
 // 256 clamp(gh, +-127) + g0. SILU is constant beyond +-16384, so the result is SILU(clamp(gw)).
 static int GCL = 0;
+// The optional line "exr 1" or "exr 2" puts each routed expert's weights in whole rows of W (its
+// index takes no column bits): docs/format/11-5-weights-in-the-table.md. 0: the line is absent.
+static int EXR = 0;
 // Table FS: docs/format/FORMAT.md, "The digests", Sigmoid.
 static int sigmoidClampTableEntry(int t);
 // Table SILU: docs/format/FORMAT.md, "The digests", SiLU; the callers add the 4096.
@@ -1031,7 +1034,7 @@ static void polScan(PolScan &PS, const string &polB) {
       /* Optional line "lidb": verifier/docs/parameter-file.md, "9. Optional lines"; on defaults,
        * "Syntax". */
       if (!strncmp(line, "lidb ", 5)) {
-        if (!llSeen || lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || tblAt ||
+        if (!llSeen || lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || EXR || tblAt ||
             !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned())
           refuse("policy-lidb");
         oneSpelling();
@@ -1045,7 +1048,7 @@ static void polScan(PolScan &PS, const string &polB) {
        * "9. Optional lines". That it is above nmin is tested after the scan (`polLayout`), where
        * the statement's words are read, and before anything is sized by it. */
       if (!strncmp(line, "nminH ", 6)) {
-        if (!llSeen || !lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || tblAt ||
+        if (!llSeen || !lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || EXR || tblAt ||
             !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned())
           refuse("policy-nminH");
         oneSpelling();
@@ -1058,7 +1061,7 @@ static void polScan(PolScan &PS, const string &polB) {
        * verifier/docs/parameter-file.md, "9. Optional lines"; on defaults, "Syntax". */
       if (!strncmp(line, "eg ", 3) || !strncmp(line, "smax ", 5)) {
         const bool isEg = line[0] == 'e';
-        if (!llSeen || smaxSeen || (isEg && egSeen) || RCL || GCL || xlSeen || tblAt ||
+        if (!llSeen || smaxSeen || (isEg && egSeen) || RCL || GCL || xlSeen || EXR || tblAt ||
             !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned())
           refuse("policy-gate-table");
         oneSpelling();
@@ -1070,7 +1073,7 @@ static void polScan(PolScan &PS, const string &polB) {
       }
       // Optional line "rcl 1": verifier/docs/parameter-file.md, "9. Optional lines".
       if (!strncmp(line, "rcl ", 4)) {
-        if (!llSeen || RCL || GCL || xlSeen || tblAt || !polCalls.empty() || !polCallsA.empty() ||
+        if (!llSeen || RCL || GCL || xlSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() ||
             !polCallsH.empty() || !scanned() || val != 1)
           refuse("policy-rcl");
         oneSpelling();
@@ -1079,7 +1082,7 @@ static void polScan(PolScan &PS, const string &polB) {
       }
       // Optional line "gcl 1": verifier/docs/parameter-file.md, "9. Optional lines".
       if (!strncmp(line, "gcl ", 4)) {
-        if (!llSeen || GCL || xlSeen || tblAt || !polCalls.empty() || !polCallsA.empty() ||
+        if (!llSeen || GCL || xlSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() ||
             !polCallsH.empty() || !scanned() || val != 1)
           refuse("policy-gcl");
         oneSpelling();
@@ -1089,13 +1092,23 @@ static void polScan(PolScan &PS, const string &polB) {
       /* Optional line "xl 5": verifier/docs/parameter-file.md, "9. Optional lines" and
        * "The optional lines on the model's arithmetic". */
       if (!strncmp(line, "xl ", 3)) {
-        if (!llSeen || xlSeen || tblAt || !polCalls.empty() || !polCallsA.empty() ||
+        if (!llSeen || xlSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() ||
             !polCallsH.empty() || !scanned())
           refuse("policy-xl");
         oneSpelling();
         if (val != 5) refuse("policy-xl");
         residualStreamLimbs = 5;
         xlSeen = true;
+        continue;
+      }
+      /* Optional line "exr 1" or "exr 2", after xl: docs/format/11-5-weights-in-the-table.md and
+       * docs/chunked-sessions-design.md. */
+      if (!strncmp(line, "exr ", 4)) {
+        if (!llSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned() ||
+            val < 1 || val > 2)
+          refuse("policy-exr");
+        oneSpelling();
+        EXR = (int)val;
         continue;
       }
       /* Optional lines with the digests of the four public tables, DW words each:
@@ -1576,6 +1589,7 @@ static int runStage(const StageInputs &in) {
     s.NE = NE; // build() tests NE if and only if some layer is MoE.
     s.V = h.V;
     s.eh = 1;
+    s.exr = (u32)EXR;
     wsSetMoe(s, p3 ? 1 : 0);
     // The vocabulary index must fit W's column bits: units 12, 13 (embedding, head) put it there.
     if ((u32)clog2(h.V) > lkW) refuse("hid-vocab-cols");

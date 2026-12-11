@@ -30,6 +30,9 @@
 struct WsShape {
   u64 D = 0, L = 0, d = 0, dh = 0, dkv = 0, dq = 0, f = 0, fe = 0, NE = 0, V = 0;
   u32 eh = 0, MOE = 0;
+  // exr: the parameter file's optional line exr, or 0. Nonzero: the routed experts' index "e" is
+  // class A on rows only (WsGrp::ro).
+  u32 exr = 0;
   vector<u8> moe;
 };
 // s.L must be set before the call.
@@ -56,6 +59,9 @@ struct WsGrp {
   char cls = 'E';
   bool high = false;
   int z = 0, t = 0, cb0 = 0;
+  // ro: a class A group that takes no column bits, whatever is left (the routed experts' index
+  // with the line exr: docs/format/11-5-weights-in-the-table.md).
+  bool ro = false;
   bool takenBit(int b) const { return high ? b >= z - t : b < t; }
   // the i-th taken bit, lowest first
   int takenAt(int i) const { return high ? z - t + i : i; }
@@ -116,7 +122,7 @@ struct WsLay {
         t = std::min(x.z, left);
       else {
         const int c = clog2(x.R);
-        t = c <= left ? c : 0;
+        t = c <= left && !x.ro ? c : 0;
       }
       x.t = t;
       x.cb0 = cb;
@@ -152,6 +158,10 @@ struct WsLay {
       for (u64 v : {s.fe, s.NE})
         if (!v || v > (1u << 24)) refuse("shape-words");
     if (s.eh > 1 || (s.eh && (!s.V || s.V > (1u << 24)))) refuse("shape-words");
+    if (s.exr > 2 || (s.exr && !anyMoe)) refuse("policy-exr");
+    // The routed experts' index: class E (low), or with exr class A on rows only.
+    WsGrp eR = s.exr ? A_("e", s.NE) : E_("e", s.NE, false);
+    eR.ro = s.exr != 0;
     lk = (int)lkW;
     m0 = 0;
     U.clear();
@@ -171,10 +181,10 @@ struct WsLay {
       } else {
         add(5, l, 2, {E_("kk", s.d, false), E_("x", s.fe, true)});
         add(6, l, 2, {E_("kk", s.d, false), E_("x", s.fe, true)});
-        add(7, l, 2, {E_("kk", s.d, false), E_("e", s.NE, false), E_("x", s.fe, true)});
-        add(8, l, 2, {E_("kk", s.d, false), E_("e", s.NE, false), E_("x", s.fe, true)});
+        add(7, l, 2, {E_("kk", s.d, false), eR, E_("x", s.fe, true)});
+        add(8, l, 2, {E_("kk", s.d, false), eR, E_("x", s.fe, true)});
         add(9, l, 2, {E_("kk", s.fe, false), E_("x", s.d, true)});
-        add(10, l, 2, {E_("kk", s.fe, false), E_("e", s.NE, false), E_("x", s.d, true)});
+        add(10, l, 2, {E_("kk", s.fe, false), eR, E_("x", s.d, true)});
         add(11, l, 2, {E_("kk", s.d, false), E_("x", s.NE, true)});
       }
     }

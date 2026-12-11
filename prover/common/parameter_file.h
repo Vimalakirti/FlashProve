@@ -178,7 +178,7 @@ inline std::string parse(const std::string &bytes, Parameters &p) {
   for (size_t i = 1; i < fixed.size(); i++)
     if (!value_line(fixed[i], "policy-name-" + fixed[i])) return why;
   if (!optional_line("lidb") || (p.has("lidb") && !optional_line("nminH"))) return why;
-  for (const char *name : {"eg", "smax", "rcl", "gcl", "xl"})
+  for (const char *name : {"eg", "smax", "rcl", "gcl", "xl", "exr"})
     if (!optional_line(name)) return why;
   // Each of the four public tables' digests takes DW lines: TBLW = 4 DW (prover/common/setting.h).
   const bool tables = value_line("tsilu0", ""); // public tables' digests: all TBLW lines or none
@@ -319,6 +319,7 @@ inline std::string limit_missed(const Parameters &p) {
       {"rcl", 1, 1, "policy-rcl"},
       {"gcl", 1, 1, "policy-gcl"},
       {"xl", 5, 5, "policy-xl"},
+      {"exr", 1, 2, "policy-exr"},
       {"MF", 24, 47, "policy-norm-F"},
       {"KF", 17, 32, "policy-norm-F"},
       {"s", 0, 63, "policy-gap-words"},
@@ -381,6 +382,7 @@ inline std::string limit_missed(const Parameters &p) {
        "with experts NE must be a power of two from 2 to 4096"},
       {!p.has("gcl") || experts, "policy-gcl", "gcl", "the line gcl needs a model with experts"},
       {!p.has("rcl") || experts, "policy-rcl", "rcl", "the line rcl needs a model with experts"},
+      {!p.has("exr") || experts, "policy-exr", "exr", "the line exr needs a model with experts"},
       {p.call.size() >= 1 && p.call.size() <= 8, "policy-call-list", last_value_line,
        "after this line a file must have from 1 to 8 call lines"},
       {twice(p.call) == p.call.size(), "policy-call-list", std::to_string(p.frame_lines + p.lines.size() + 1 + twice(p.call)),

@@ -60,8 +60,10 @@ struct Weights {
   // the weight's limb. `T`: an extension-field element. With cut > 0, the outputs form 2^cut equal
   // runs, phi is applied to each run, and a column's 2^cut sums are adjacent in `table`. `scratch`
   // has row_pass_scratch() bytes. If only_layer is not negative, only the sums of that layer's
-  // tensor are written, at their positions in the group's table.
+  // tensor are written, at their positions in the group's table. If `on` is not null (exr 2), for a
+  // routed kind only the experts e with on[lm NE + e] nonzero are read and written, lm the MoE
+  // layer's number in the group; the others' sums are left as they were.
   virtual void row_pass(int kind, int group, int cut, const T *phi, T *table, void *scratch, cudaStream_t stream,
-                        int only_layer = -1) const {}
+                        int only_layer = -1, const unsigned char *on = nullptr) const {}
   virtual size_t row_pass_scratch() const { return 0; }
 };

@@ -80,7 +80,7 @@ size_t borderCmpF = 0; // Comparisons of placement records made; `runStage` chec
        * The terms follow the rows of docs/format/11-2-feed-forward-segment.md, "The claims, in
        * order"; row 13 is added below. */
       const size_t lin = forestLins(fo) + 3 + (2 + ((u64)ledNO() + (u64)ledNS() + (u64)ledLines()) * NI) +
-                         (nT ? NN * Lam + (p3 ? LamM * (1 + NE) : 0) : 0) + 3 + (p3 ? 3 : 0) + (p3 ? LamM : 0) + 3 +
+                         (nT ? NN * Lam + (p3 ? LamM * (1 + NE) : 0) + (p3 && EXR == 2 ? LamM * NE : 0) : 0) + 3 + (p3 ? 3 : 0) + (p3 ? LamM : 0) + 3 +
                          (g == 0 ? 1 : 0) + 3 + 1;
       // nX4: the range check's reads: NX in docs/format/11-2-feed-forward-segment.md, "The claims,
       // in order".
