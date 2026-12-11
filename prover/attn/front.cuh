@@ -31,6 +31,12 @@ __global__ void k_drawA(Tr *tr, Round round, T *o, int n) {
   tr_point(t, round, o, n);
   *tr = t;
 }
+// *o = eq(z, c) for the n-bit index c, z's coordinate 0 the top bit (1 if n = 0). One thread.
+__global__ void k_eqAt(const T *z, int n, int c, T *o) {
+  T w = F::one();
+  for (int v = 0; v < n; v++) w = F::mul(w, ((c >> (n - 1 - v)) & 1) ? z[v] : F::sub(F::one(), z[v]));
+  *o = w;
+}
 struct AFront {
   // Call plan() and allocate() once, in this order; then phase1() and run() for each sub-proof.
   APlan P;
@@ -83,6 +89,10 @@ struct AFront {
   // By segment kind: the offset of each piece's first key in its call's key array, by piece number.
   size_t *oRM = nullptr, *oRD = nullptr, *oFM = nullptr, *oFD = nullptr, *oWL = nullptr, *oWH = nullptr, *oIX = nullptr;
   AOff kM, kD;
+  // Region R (P.p.lP > 0; docs/chunked-sessions-design.md, 3.3.1): its keys and offsets, and the
+  // prefix's keys and values (kP, vP: [lam][PR][dkv], null while p0 = 0) with their limb planes.
+  ARegR rgR;
+  const i16 *kP = nullptr, *vP = nullptr;
 
   // A unit: one call's pieces of one segment kind. Its inner point: zkp(ci)'s last b coordinates.
   struct PS {
@@ -92,7 +102,11 @@ struct AFront {
     int *in = nullptr;            // device: the pieces' numbers
     T *wp = nullptr;              // device: the pieces' weights (`gc::k_wps`), then their sum
   };
-  std::vector<PS> psKR, psKF;    // units of RM, RD and of FM, FD, in the order of sending
+  std::vector<PS> psKR, psKF;    // units of RM, RD (RR) and of FM, FD (FR), in the order of sending
+  // The qa tables of unit f of psKF: its q's, qiQ[f], and its k's, qiK[f] (-1 for FR: the prefix's
+  // keys are not in qa). Then from qE on: o, the value products' (M, D), q and k at the index.
+  std::vector<int> qiQ, qiK;
+  int qE = 0;
   std::vector<PS *> asp;         // psKR, then psKF
   PS psW, psX, psH;              // the units of WL, IX and WH
   int cR = -1, cX = -1, cH = -1; // their calls
@@ -105,6 +119,17 @@ struct AFront {
   size_t nSend = 0; // elements that `run` writes to `sends`
   // Variables per SC3 (degree-3 sumcheck): scores (2), Z o, value product (2), q k[ix], ix's bits.
   int nvFM = 0, nvFD = 0, nvE = 0, nvM = 0, nvD = 0, nvF = 0, nvH = 0;
+  int nvFR = 0, nvR = 0; // region R: FR's scores and the value product over the prefix
+  // A unit's region: 0 M, 1 D, 2 R; its SC3's variables; its slot bits.
+  static int regOf(int seg) { return seg == A_RD || seg == A_FD ? 1 : seg == A_RR || seg == A_FR ? 2 : 0; }
+  int nvOf(int seg) const { return seg == A_FD ? nvFD : seg == A_FR ? nvFR : nvFM; }
+  int n0Of(int seg) const { return regOf(seg) == 2 ? P.p.nR : regOf(seg) ? P.p.nD : P.p.nM; }
+  int lslOf(int reg) const { return reg == 2 ? P.p.lnT + P.p.lnTP : reg ? P.p.lnT : 2 * P.p.lnT - 1; }
+  // The cell number, over 2^lmS, of plane 0 of piece 0 of a region in `as`.
+  size_t regBase(int reg) const {
+    const size_t NI5 = (size_t)5 * NI;
+    return (reg == 2 ? (NI5 << P.p.nM) + (NI5 << P.p.nD) : reg ? (NI5 << P.p.nM) : 0) >> P.p.lmS;
+  }
   // Elements that an SC3 (engines_s3.cuh) sends: the hiding polynomial's sum, 3 per variable, 2 for
   // the further variable Y (degree 2 in the maps whose end values are sent), 2 per piece.
   static size_t sc3n(int nv, int nb) { return sc_door::slots(sc_door::Form::SUM3, nv, 2 * (size_t)nb, 2); }
@@ -137,12 +162,13 @@ struct AFront {
   T *egW = nullptr, *eiW = nullptr, *ecW = nullptr, *hiW = nullptr, *loW = nullptr, *eih = nullptr, *eil = nullptr,
     *egX = nullptr, *eiX = nullptr, *egH = nullptr, *etg = nullptr,
     *etk = nullptr, *etbg = nullptr, *etbi = nullptr, *eri = nullptr, *erg = nullptr, *erc = nullptr, *loF = nullptr,
-    *epj = nullptr, *epg = nullptr, *ptM = nullptr, *ptD = nullptr;
+    *epj = nullptr, *epg = nullptr, *ptM = nullptr, *ptD = nullptr, *ptR = nullptr, *ownJ = nullptr;
   // The sources, weights and round-0 sums of the sumchecks, and values to send.
   T *BE = nullptr, *AC = nullptr, *W0E = nullptr, *n2b = nullptr, *AVM = nullptr, *AVD = nullptr, *W0VM = nullptr,
     *W0VD = nullptr, *wvM = nullptr, *wvD = nullptr, *W0F = nullptr, *W0H = nullptr, *KC = nullptr, *h4E = nullptr,
     *h4M = nullptr, *h4D = nullptr, *h4F = nullptr, *h4H = nullptr, *v5 = nullptr, *vX = nullptr, *vH = nullptr,
-    *vbuf = nullptr, *KCs = nullptr, *ibs = nullptr, *cyD = nullptr;
+    *vbuf = nullptr, *KCs = nullptr, *ibs = nullptr, *cyD = nullptr, *AVR = nullptr, *W0VR = nullptr,
+    *wvR = nullptr, *h4R = nullptr, *rrR = nullptr, *n2bR = nullptr;
   // The work arrays of SC3 and its end values.
   T *AA = nullptr, *BA = nullptr, *sW1 = nullptr, *sW2 = nullptr, *As = nullptr, *Bs = nullptr, *BsF = nullptr;
   struct Tmp {
@@ -189,8 +215,8 @@ struct AFront {
     Ltab[A_AH] = (size_t)Tn;
     Ltab[A_AO] = Ltab[A_QA] = (size_t)1 << p.la;
     Ltab[A_BA] = (size_t)1 << p.lmb;
-    ncell[A_AS] = ((size_t)(5 * NI) << p.nM) + ((size_t)(5 * NI) << p.nD);
-    ncell[A_AH] = (size_t)(8 + lt) * Lam * H * Tn;
+    ncell[A_AS] = ((size_t)(5 * NI) << p.nM) + ((size_t)(5 * NI) << p.nD) + (p.lP ? (size_t)(5 * NI) << p.nR : 0);
+    ncell[A_AH] = (size_t)(8 + p.lI) * Lam * H * Tn;
     ncell[A_AO] = (size_t)(p.wd == 4 ? 4 : 2) * Lam * p.dq * Tn;
     ncell[A_BA] = 0; // set below, once the forest's numbers are known
     ncell[A_QA] = (size_t)2 * Lam * (2 * p.dq + 2 * p.dkv) * Tn;
@@ -275,6 +301,14 @@ struct AFront {
       kD.kr[lam] = K[P.callOf(A_RD, lam)];
       kD.kf[lam] = K[P.callOf(A_FD, lam)];
     }
+    if (p.lP) {
+      rgR.oR = offs(A_RR);
+      rgR.oF = offs(A_FR);
+      for (int lam = 0; lam < Lam; lam++) {
+        rgR.k.kr[lam] = K[P.callOf(A_RR, lam)];
+        rgR.k.kf[lam] = K[P.callOf(A_FR, lam)];
+      }
+    }
     fws = dalA<char>(std::max(a_forward_scratch(p), a_forward_all_scratch(p)));
     nAO = 1; // TO
     nvFM = lg + 2 * lnT - 1 + ldh;
@@ -284,6 +318,8 @@ struct AFront {
     nvD = lB + lnT + lg;
     nvF = ldh + lg + lt;
     nvH = 4 + lg + lt;
+    nvFR = p.lP ? lg + lnT + p.lnTP + ldh : 0;
+    nvR = p.lP ? lB + lnT + p.lnTP + lg : 0;
     // The unit of call ci and segment kind seg. Its pieces are sorted by piece number.
     auto mkps = [&](int ci, int seg) {
       PS s;
@@ -316,10 +352,10 @@ struct AFront {
     };
     for (int i = 0; i < NC; i++) {
       if (P.C[i].kind == A_KR)
-        for (int s_ : {A_RM, A_RD})
+        for (int s_ : {A_RM, A_RD, A_RR})
           if (std::find(P.C[i].segs.begin(), P.C[i].segs.end(), s_) != P.C[i].segs.end()) psKR.push_back(mkps(i, s_));
       if (P.C[i].kind == A_KFM || P.C[i].kind == A_KFD)
-        for (int s_ : {A_FM, A_FD})
+        for (int s_ : {A_FM, A_FD, A_FR})
           if (std::find(P.C[i].segs.begin(), P.C[i].segs.end(), s_) != P.C[i].segs.end()) psKF.push_back(mkps(i, s_));
       for (int s_ : P.C[i].segs) {
         if (s_ == A_WL) cR = i;
@@ -330,21 +366,29 @@ struct AFront {
     psW = mkps(cR, A_WL);
     psX = mkps(cX, A_IX);
     psH = mkps(cH, A_WH);
-    nAS = 3; // TA, TA_VM, TA_VD
+    nAS = p.lP ? 4 : 3; // TA, TA_VM, TA_VD (, TA_VR)
     nAH = (int)psKF.size() + 6;
-    nQA = 2 * (int)psKF.size() + 5;
+    qiQ.clear();
+    qiK.clear();
+    qE = 0;
+    for (auto &s : psKF) {
+      qiQ.push_back(qE++);
+      qiK.push_back(s.seg == A_FR ? -1 : qE++);
+    }
+    nQA = qE + 5;
     nSend = 3 * psKR.size();
-    for (auto &s : psKF) nSend += 7 + sc3n(s.seg == A_FD ? nvFD : nvFM, s.cnt);
-    nSend += 5 + lt + 2 + (p.wd == 4 ? 4 : 0) + sc3n(nvE, NI) + 2 + sc3n(nvM, NI) + sc3n(nvD, NI) + NI + sc3n(nvF, NI) +
-             a_scd_nout(lt, lg, Lam, NI) + sc3n(nvH, NI);
-    const size_t nBig = (size_t)NI << std::max(std::max(nvF, nvFM), std::max(nvM, nvH));
+    for (auto &s : psKF) nSend += 7 + sc3n(nvOf(s.seg), s.cnt);
+    nSend += 5 + p.lI + 2 + (p.wd == 4 ? 4 : 0) + sc3n(nvE, NI) + 2 + sc3n(nvM, NI) + sc3n(nvD, NI) + NI +
+             sc3n(nvF, NI) + a_scd_nout(p.lI, lg, Lam, NI, lt) + sc3n(nvH, NI);
+    if (p.lP) nSend += 1 + sc3n(nvR, NI);
+    const size_t nBig = (size_t)NI << std::max(std::max(std::max(nvF, nvFM), std::max(nvM, nvH)), std::max(nvFR, nvR));
     {
       hz::Late late; // AA and BA are first used after `hz::late_hook`
       AA = dalA<T>(nBig);
       BA = dalA<T>(nBig);
     }
     const size_t mxL = std::max(std::max(Ltab[A_AS], Ltab[A_BA]), std::max((size_t)1 << p.la, (size_t)Tn));
-    vbuf = dalA<T>(64 + Lam + NI * (lt + 1));
+    vbuf = dalA<T>(64 + Lam + NI * (p.lI + 1));
     As = dalA<T>(NI);
     Bs = dalA<T>(NI);
     egW = dalA<T>(p.G);
@@ -360,11 +404,12 @@ struct AFront {
     eri = dalA<T>(Tn);
     erg = dalA<T>(p.G);
     erc = dalA<T>(dh);
-    KC = dalA<T>((size_t)Lam * p.G * Tn);
+    KC = dalA<T>((size_t)Lam * p.G << p.lI); // the keys at absolute positions, 2^lI per (lam, g)
     rps = dalA<T>(64);
     KCs = dalA<T>(Lam);
-    ibs = dalA<T>((size_t)NI * lt);
-    cyD = dalA<T>(2 * lt + 1);
+    ibs = dalA<T>((size_t)NI * p.lI);
+    cyD = dalA<T>(2 * p.lI + 1);
+    ownJ = dalA<T>(1);
     etk = dalA<T>(16);
     rF = dalA<T>(64);
     BsF = dalA<T>(NI);
@@ -398,22 +443,23 @@ struct AFront {
     for (auto &s : psKF) asp.push_back(&s);
     for (int a = 0; a < nAS; a++) phiAS.push_back(dalA<T>(Ltab[A_AS]));
     for (auto *s : asp) {
-      ehAS.push_back(dalA<T>((size_t)1 << ((s->seg == A_RD || s->seg == A_FD ? p.nD : p.nM) - p.lmS)));
+      ehAS.push_back(dalA<T>((size_t)1 << (n0Of(s->seg) - p.lmS)));
       v3.push_back(dalA<T>(8));
     }
+    const int nTx = std::max(p.nT, p.nTP); // tile columns: nT, or nTP in region R
     for (auto &s : psKF) {
       (void)s;
       KFx x;
       x.eg = dalA<T>(p.G);
       x.ei = dalA<T>(p.B);
       x.ej = dalA<T>(p.B);
-      x.wt = dalA<T>(p.nT * p.nT);
+      x.wt = dalA<T>((size_t)p.nT * nTx);
       x.WI = dalA<T>(p.nT);
-      x.WJ = dalA<T>(p.nT);
+      x.WJ = dalA<T>(nTx);
       x.phiM = dalA<T>(Tn);
       x.qf = dalA<T>((size_t)Lam * p.H * p.nT * dh);
-      x.kf = dalA<T>((size_t)Lam * p.G * p.nT * dh);
-      x.W0 = dalA<T>((size_t)p.G * p.nT * p.nT);
+      x.kf = dalA<T>((size_t)Lam * p.G * nTx * dh);
+      x.W0 = dalA<T>((size_t)p.G * p.nT * nTx);
       x.h4 = dalA<T>(4);
       x.v7 = dalA<T>(8);
       x.rr = dalA<T>(64);
@@ -436,6 +482,18 @@ struct AFront {
       AVM = dalA<T>((size_t)NI << nvM);
       AVD = dalA<T>((size_t)NI << nvD);
     }
+    if (p.lP) {
+      hz::Late late; // AVR, as AVM
+      AVR = dalA<T>((size_t)NI << nvR);
+    }
+    if (p.lP) {
+      W0VR = dalA<T>((size_t)p.G * p.nT * p.nTP);
+      wvR = dalA<T>((size_t)p.nT * p.nTP);
+      h4R = dalA<T>(4);
+      rrR = dalA<T>(64);
+      ptR = dalA<T>(64);
+      n2bR = dalA<T>((size_t)Lam * p.G * p.PR);
+    }
     W0VM = dalA<T>((size_t)p.G * p.nT * p.nT);
     W0VD = dalA<T>((size_t)p.G * p.nT);
     wvM = dalA<T>(p.nT * p.nT);
@@ -446,7 +504,7 @@ struct AFront {
     h4F = dalA<T>(4);
     h4H = dalA<T>(4);
     v5 = dalA<T>(8);
-    vX = dalA<T>(p.lt + 1);
+    vX = dalA<T>(p.lI + 1);
     vH = dalA<T>(4);
     W0F = dalA<T>((size_t)p.G * Tn);
     W0H = dalA<T>((size_t)p.G * Tn * 16);
@@ -459,12 +517,13 @@ struct AFront {
     epg = dalA<T>(p.G);
     etbg = dalA<T>(p.G);
     etbi = dalA<T>(Tn);
-    epj = dalA<T>(Tn);
+    epj = dalA<T>(Tn); // eq of pj's last lt coordinates: the chunk's own positions
     om4 = dalA<T>(NI);
     om5 = dalA<T>(NI);
     loF = dalA<T>(dh);
     {
       int mw = std::max(std::max(nvH, nvE), std::max(std::max(nvFM, nvF) - p.ldh, nvM - p.lB));
+      if (p.lP) mw = std::max(mw, std::max(nvFR - p.ldh, nvR - p.lB));
       sW1 = dalA<T>(((size_t)1 << mw) / 2 + 2);
       sW2 = dalA<T>(((size_t)1 << mw) / 4 + 2);
     }
@@ -479,9 +538,10 @@ struct AFront {
     size_t s = 0;
     for (int i = 0; i < 5; i++) s = std::max(s, a_table_scratch(9, ncell[i] / Ltab[i], Ltab[i]));
     engX.reserve(s);
-    eng0.reserve(std::max(s, a_scd_scratch(p.lt, p.lgk, p.HA, p.Lam)));
-    for (size_t i = 0; i < psKF.size() + 2; i++)
-      tq.push_back({dalA<T>(p.dh), dalA<T>(p.nT * p.nT), dalA<T>(p.nT), dalA<T>(p.nT), dalA<T>(p.B)});
+    eng0.reserve(std::max(s, a_scd_scratch(p.lI, p.lgk, p.HA, p.Lam, p.lt)));
+    const int nTx = std::max(p.nT, p.nTP);
+    for (size_t i = 0; i < psKF.size() + 3; i++)
+      tq.push_back({dalA<T>(p.dh), dalA<T>((size_t)p.nT * nTx), dalA<T>(p.nT), dalA<T>(nTx), dalA<T>(p.B)});
   }
   // q is [lam][t][H dh], and k and v are [lam][t][G dh], all int16 on the device. They must stay
   // valid until run()'s kernels have finished. Fills all cells except the zero fill, all keys, and
@@ -499,8 +559,13 @@ struct AFront {
       if (e_ < ((size_t)1 << P.C[i].n))
         kA_fill16<<<nbk(((size_t)1 << P.C[i].n) - e_), 256>>>(K[i] + e_, ((size_t)1 << P.C[i].n) - e_, (u16)P.C[i].pk0);
     }
+    if (P.p.lP && P.p.p0 > 0) {
+      // The prefix's keys and values from a session's earlier chunks: milestone 5b.
+      printf("attention: internal error: a chunk after the first needs the session's keys and values\n");
+      exit(4);
+    }
     a_forward_all(P, shl, q, k, v, Tt, mo, io, Zo, o, rem, cell[A_AS], kM, kD, oRM, oFM, oRD, oFD, cell[A_AH],
-                  cell[A_AO], cell[A_QA], K[P.callOf(A_WL, 0)], K[P.callOf(A_WH, 0)], oWL, oWH, oIX, err, fws, 0);
+                  cell[A_AO], cell[A_QA], K[P.callOf(A_WL, 0)], K[P.callOf(A_WH, 0)], oWL, oWH, oIX, err, fws, 0, rgR);
     for (int i = 0; i < NC; i++) FO.counts(i, K[i], pubd[i], padded[i].data());
     FO.planes();
     CK(cudaMemcpyAsync(cell[A_BA], FO.bits(0), FO.plan.plane_bits(), cudaMemcpyDeviceToDevice,
@@ -534,7 +599,8 @@ struct AFront {
     T *o_ = sends, *WAS = W, *WAH = WAS + nAS * kAS, *WAO = WAH + nAH * eAH, *WQA = WAO + nAO * eAO,
       *WBA = WQA + nQA * eQA;
     const int n1 = (int)asp.size(), nKF = (int)psKF.size(), nKR = (int)psKR.size(), lslM = 2 * lnT - 1, lslD = lnT,
-              qE = 2 * nKF, qV = qE + 1, qF = qE + 3, qJ = qE + 4;
+              lslR = lnT + p.lnTP, qV = qE + 1, qF = qE + 3, qJ = qE + 4, lI = p.lI;
+    const bool rR = p.lP != 0;
     gc::EqList E;
     gc::OuList O;
     const S3Work wk{AA, BA, sW1, sW2};
@@ -578,15 +644,13 @@ struct AFront {
     }
     for (int a = 0; a < n1; a++) {
       PS &s = *asp[a];
-      const int n0 = (s.seg == A_RD || s.seg == A_FD) ? p.nD : p.nM;
-      E.add(zkp(s.ci) + s.n - s.b, n0 - p.lmS, ehAS[a]);
+      E.add(zkp(s.ci) + s.n - s.b, n0Of(s.seg) - p.lmS, ehAS[a]);
     }
     // One table TA serves all units of asp: each inner point ends in zx's last lmS coordinates.
     E.add(FO.claims->zx + FO.plan.dT - p.lmS, p.lmS, phiAS[0]);
     for (int f = 0; f < nKF; f++) {
       PS &s = psKF[f];
-      const bool dg = s.seg == A_FD;
-      T *zg = zkp(s.ci) + s.n - s.b, *zP = zg + lg, *zi = dg ? zP + lnT : zP + 2 * lnT - 1, *zj = zi + lB;
+      T *zg = zkp(s.ci) + s.n - s.b, *zP = zg + lg, *zi = zP + lslOf(regOf(s.seg)), *zj = zi + lB;
       E.add(zg, lg, kx[f].eg);
       E.add(zi, lB, kx[f].ei);
       E.add(zj, lB, kx[f].ej);
@@ -604,19 +668,20 @@ struct AFront {
     E.run();
     for (int f = 0; f < nKF; f++) {
       PS &s = psKF[f];
-      gc::k_slots<<<1, 256, smS>>>(p, s.seg == A_FD, zkp(s.ci) + s.n - s.b + lg, kx[f].wt, kx[f].WI, kx[f].WJ);
+      gc::k_slots<<<1, 256, smS>>>(p, regOf(s.seg), zkp(s.ci) + s.n - s.b + lg, kx[f].wt, kx[f].WI, kx[f].WJ);
     }
     gc::k_slotI<<<1, 256>>>(p, 0, eih, wvM);
     gc::k_slotI<<<1, 256>>>(p, 1, eih, wvD);
+    if (rR) gc::k_slotI<<<1, 256>>>(p, 2, eih, wvR);
     for (int f = 0; f < nKF; f++) {
-      const bool dg = psKF[f].seg == A_FD;
       O.add(kx[f].WI, lnT, kx[f].ei, lB, phiAH[f]);
-      O.add(kx[f].eg, lg, kx[f].wt, dg ? lslD : lslM, kx[f].W0);
+      O.add(kx[f].eg, lg, kx[f].wt, lslOf(regOf(psKF[f].seg)), kx[f].W0);
     }
     O.add(loW, ls, eiW, lt, phiAO[0]); // TO, for WL and WH
     O.add(egW, lg, eiW, lt, W0E);
     O.add(egW, lg, wvM, lslM, W0VM);
     O.add(egW, lg, wvD, lslD, W0VD);
+    if (rR) O.add(egW, lg, wvR, lslR, W0VR);
     O.run();
     const cudaEvent_t ev0 = rec(s0);
     wait(sx, ev0);
@@ -628,12 +693,20 @@ struct AFront {
     }
     for (int f = 0; f < nKF; f++) {
       PS &s = psKF[f];
-      const bool dg = s.seg == A_FD;
+      const int dg = regOf(s.seg);
       k_rowval<<<1, 256, 0, sx>>>(p, WAH + (size_t)f * eAH, 0, s.wp, s.in, s.cnt, kx[f].eg, kx[f].v7 + 5);
-      gc::k_foldtile<<<nbk((size_t)Lam * H * p.nT * dh, 256, 2048), 256, smB, sx>>>(p, q, H, kx[f].ei, kx[f].qf);
-      gc::k_foldtile<<<nbk((size_t)Lam * p.G * p.nT * dh, 256, 2048), 256, smB, sx>>>(p, k, p.G, kx[f].ej, kx[f].kf);
-      a_s3_prep(gc::Src4{p, dg, dg ? lslD : lslM, s.in, kx[f].qf, kx[f].kf}, dg ? nvFD : nvFM, ldh, s.cnt, s.wp,
-                kx[f].W0, kx[f].h4, sx, &engX);
+      gc::k_foldtile<<<nbk((size_t)Lam * H * p.nT * dh, 256, 2048), 256, smB, sx>>>(p, q, H, kx[f].ei, kx[f].qf, Tn,
+                                                                                   p.nT);
+      if (dg != 2)
+        gc::k_foldtile<<<nbk((size_t)Lam * p.G * p.nT * dh, 256, 2048), 256, smB, sx>>>(p, k, p.G, kx[f].ej, kx[f].kf,
+                                                                                        Tn, p.nT);
+      else if (kP) // the prefix's keys below p0, 0 from there on
+        gc::k_foldtile<<<nbk((size_t)Lam * p.G * p.nTP * dh, 256, 2048), 256, smB, sx>>>(p, kP, p.G, kx[f].ej,
+                                                                                         kx[f].kf, p.PR, p.nTP);
+      else
+        CK(cudaMemsetAsync(kx[f].kf, 0, (size_t)Lam * p.G * p.nTP * dh * sizeof(T), sx));
+      a_s3_prep(gc::Src4{p, dg, lslOf(dg), s.in, kx[f].qf, kx[f].kf}, nvOf(s.seg), ldh, s.cnt, s.wp, kx[f].W0,
+                kx[f].h4, sx, &engX);
     }
     const cudaEvent_t evF = rec(sx);
     gc::k_rowsE<<<nbk((size_t)NI * p.G * Tn * 8, 256, 4096), 256, smC, sx>>>(p, psW.in, psW.cnt, ecW, Zo, o, rem, BE,
@@ -645,10 +718,18 @@ struct AFront {
     tabs(A_AO, 1, phiAO.data(), WAO, eAO, sx, &engX);
     k_rowval<<<1, 256, 0, sx>>>(p, WAH + (size_t)nKF * eAH, 1, psW.wp, psW.in, psW.cnt, egW, v5 + 2);
     k_rhval<<<1, 256, 0, sx>>>(p, WAO, hiW, psW.wp, psW.in, psW.cnt, egW, v5 + 3);
-    k_ibval<<<lt, 256, 0, sx>>>(p, WAH + (size_t)(nKF + 1) * eAH, psX.wp, psX.in, psX.cnt, egX, vX);
+    k_ibval<<<lI, 256, 0, sx>>>(p, WAH + (size_t)(nKF + 1) * eAH, psX.wp, psX.in, psX.cnt, egX, vX);
     k_rhval<<<1, 256, 0, sx>>>(p, WAO, hiW, psH.wp, psH.in, psH.cnt, egH, vH);
     const cudaEvent_t evE = rec(sx);
-    gc::k_dotc<<<nbk((size_t)Lam * p.G * Tn * 8, 256, 4096), 256, smC, sx>>>(p, v, ecW, n2b);
+    gc::k_dotc<<<nbk((size_t)Lam * p.G * Tn * 8, 256, 4096), 256, smC, sx>>>(p, v, ecW, n2b, Tn);
+    if (rR) {
+      if (vP)
+        gc::k_dotc<<<nbk((size_t)Lam * p.G * p.PR * 8, 256, 4096), 256, smC, sx>>>(p, vP, ecW, n2bR, p.PR);
+      else
+        CK(cudaMemsetAsync(n2bR, 0, (size_t)Lam * p.G * p.PR * sizeof(T), sx));
+      gc::k_arrV<<<(unsigned)std::min<size_t>((size_t)NI * p.G * p.nT * p.nTP, 1 << 16), 256, smV, sx>>>(
+          p, 2, psW.in, psW.cnt, eil, cell[A_AS], AVR);
+    }
     gc::k_arrV<<<(unsigned)std::min<size_t>((size_t)NI * p.G * p.hP * p.nT, 1 << 16), 256, smV, sx>>>(
         p, 0, psW.in, psW.cnt, eil, cell[A_AS], AVM);
     gc::k_arrV<<<(unsigned)std::min<size_t>((size_t)NI * p.G * p.nT, 1 << 16), 256, smV, sx>>>(p, 1, psW.in, psW.cnt,
@@ -661,12 +742,10 @@ struct AFront {
     tabs(A_AS, 1, phiAS.data(), WAS, kAS, s0, e0);
     for (int a = 0; a < n1; a++) {
       PS &s = *asp[a];
-      const bool dg = s.seg == A_RD || s.seg == A_FD;
-      const int n0 = dg ? p.nD : p.nM;
+      const int n0 = n0Of(s.seg);
       T *dst = a < nKR ? v3[a] : kx[a - nKR].v7;
-      k_planes<<<(a < nKR ? 3 : 5), 256>>>(WAS, ehAS[a], n0 - p.lmS, s.wp, s.in, s.cnt,
-                                           dg ? ((size_t)(5 * NI) << p.nM) >> p.lmS : 0, ((size_t)NI << n0) >> p.lmS,
-                                           dst);
+      k_planes<<<(a < nKR ? 3 : 5), 256>>>(WAS, ehAS[a], n0 - p.lmS, s.wp, s.in, s.cnt, regBase(regOf(s.seg)),
+                                           ((size_t)NI << n0) >> p.lmS, dst);
     }
     {
       std::vector<gc::SdJob> v;
@@ -682,23 +761,22 @@ struct AFront {
     wait(s0, evF);
     for (int f = 0; f < nKF; f++) {
       PS &s = psKF[f];
-      const bool dg = s.seg == A_FD;
-      const int nv = dg ? nvFD : nvFM;
+      const int dg = regOf(s.seg), nv = nvOf(s.seg);
       T *rr_ = kx[f].rr;
       sendl({{kx[f].v7, 6, kx[f].h4 + 3, 1}});
-      a_s3_run(gc::Src4{p, dg, dg ? lslD : lslM, s.in, kx[f].qf, kx[f].kf}, nv, ldh, s.cnt, s.wp, kx[f].W0, wk,
-               kx[f].h4, tr, o_, rr_, As, Bs, nws(), s0, e0);
+      a_s3_run(gc::Src4{p, dg, lslOf(dg), s.in, kx[f].qf, kx[f].kf}, nv, ldh, s.cnt, s.wp, kx[f].W0, wk, kx[f].h4, tr,
+               o_, rr_, As, Bs, nws(), s0, e0);
       o_ += sc3n(nv, s.cnt);
       wait(sx, rec(s0));
       Tmp &t = tq[f];
       gc::k_slots<<<1, 256, smS, sx>>>(p, dg, rr_ + lg, t.wt, t.WI, t.WJ);
       a_eq(rr_ + nv - ls, ls, t.lo, sx);
-      O.add3(t.lo, ls, t.WI, lnT, kx[f].ei, lB, phiQA[2 * f]);
-      O.add3(t.lo, ls, t.WJ, lnT, kx[f].ej, lB, phiQA[2 * f + 1]);
+      O.add3(t.lo, ls, t.WI, lnT, kx[f].ei, lB, phiQA[qiQ[f]]);
+      if (qiK[f] >= 0) O.add3(t.lo, ls, t.WJ, lnT, kx[f].ej, lB, phiQA[qiK[f]]);
       O.run(sx);
     }
     wait(s0, evE);
-    sendl({{v5, p.wd == 4 ? 7 : 5, nullptr, 0}, {vX, lt, nullptr, 0}, {vH, p.wd == 4 ? 4 : 2, nullptr, 0}});
+    sendl({{v5, p.wd == 4 ? 7 : 5, nullptr, 0}, {vX, lI, nullptr, 0}, {vH, p.wd == 4 ? 4 : 2, nullptr, 0}});
     a_s3_run(gc::SrcE{p, psW.in, Zo, BE}, nvE, 0, NI, psW.wp, W0E, wk, h4E, tr, o_, rrE, As, Bs, nws(), s0, e0);
     o_ += sc3n(nvE, NI);
     wait(sx, rec(s0));
@@ -707,29 +785,39 @@ struct AFront {
     O.run(sx);
     k_drawA<<<1, 1>>>(tr, Round::BAT_SIGMA, gam, 1);
     wait(s0, evV);
-    const gc::SrcV sM{p, 0, lslM, psW.in, AVM, n2b, gam}, sD{p, 1, lslD, psW.in, AVD, n2b, gam};
+    const gc::SrcV sM{p, 0, lslM, psW.in, AVM, n2b, gam}, sD{p, 1, lslD, psW.in, AVD, n2b, gam},
+        sR{p, 2, lslR, psW.in, AVR, n2bR, gam};
     a_s3_prep(sM, nvM, lB, NI, psW.wp, W0VM, h4M, s0, e0);
     a_s3_prep(sD, nvD, lB, NI, psW.wp, W0VD, h4D, s0, e0);
-    sendl({{h4M + 3, 1, h4D + 3, 1}});
+    if (rR) {
+      a_s3_prep(sR, nvR, lB, NI, psW.wp, W0VR, h4R, s0, e0);
+      sendl({{h4M + 3, 1, h4D + 3, 1}, {h4R + 3, 1, nullptr, 0}});
+    } else
+      sendl({{h4M + 3, 1, h4D + 3, 1}});
     a_s3_run(sM, nvM, lB, NI, psW.wp, W0VM, wk, h4M, tr, o_, rrM, As, Bs, nws(), s0, e0);
     o_ += sc3n(nvM, NI);
     a_s3_run(sD, nvD, lB, NI, psW.wp, W0VD, wk, h4D, tr, o_, rrD, As, Bs, nws(), s0, e0);
     o_ += sc3n(nvD, NI);
+    if (rR) {
+      a_s3_run(sR, nvR, lB, NI, psW.wp, W0VR, wk, h4R, tr, o_, rrR, As, Bs, nws(), s0, e0);
+      o_ += sc3n(nvR, NI);
+    }
     wait(sx, rec(s0));
-    for (int dg = 0; dg < 2; dg++) {
-      const int nv = dg ? nvD : nvM;
-      T *rr_ = dg ? rrD : rrM, *pt = dg ? ptD : ptM;
+    for (int dg = 0; dg < (rR ? 3 : 2); dg++) {
+      const int nv = dg == 2 ? nvR : dg ? nvD : nvM;
+      T *rr_ = dg == 2 ? rrR : dg ? rrD : rrM, *pt = dg == 2 ? ptR : dg ? ptD : ptM;
       Tmp &t = tq[nKF + dg];
       k_cat<<<1, 64, 0, sx>>>(pt, rr_, nv - lB, ziW + lnT, lB);
       k_cat<<<1, 64, 0, sx>>>(pt + nv, rr_ + nv - lB, lB, rr_, 0);
-      E.add(pt + (dg ? p.nD : p.nM) - p.lmS, p.lmS, phiAS[1 + dg]);
+      E.add(pt + (dg == 2 ? p.nR : dg ? p.nD : p.nM) - p.lmS, p.lmS, phiAS[1 + dg]);
+      if (dg == 2) continue; // the prefix's values are not in qa
       E.add(rr_ + nv - lB, lB, t.ej);
       gc::k_slots<<<1, 256, smS, sx>>>(p, dg, rr_ + lg, t.wt, t.WI, t.WJ);
       O.add3(loW, ls, t.WJ, lnT, t.ej, lB, phiQA[qV + dg]);
     }
     E.run(sx);
     O.run(sx);
-    tabs(A_AS, 2, phiAS.data() + 1, WAS + kAS, kAS, sx, &engX);
+    tabs(A_AS, nAS - 1, phiAS.data() + 1, WAS + kAS, kAS, sx, &engX);
     k_drawA<<<1, 1>>>(tr, Round::ZERO, tpts, 2 * lg + 2 * lt + 4);
     {
       T *tg = tpts, *ti = tg + lg, *tk = ti + lt, *tbg = tk + 4, *tbi = tbg + lg, *eti_ = phiAH[nKF + 3];
@@ -746,7 +834,7 @@ struct AFront {
       k_m6<<<1, 64>>>(p, WAH + (size_t)(nKF + 3) * eAH, etg, vbuf);
       sendl({{vbuf, NI, nullptr, 0}});
       a_coins(tr, NI, om);
-      const gc::SrcF sF{p, q, k, io};
+      const gc::SrcF sF{p, q, k, io, kP};
       a_s3_prep(sF, nvF, ldh, NI, om, W0F, h4F, s0, e0);
       a_s3_run(sF, nvF, ldh, NI, om, W0F, wk, h4F, tr, o_, rF, As, BsF, nws(), s0, e0);
       o_ += sc3n(nvF, NI);
@@ -760,20 +848,26 @@ struct AFront {
       O.add(loF, ls, eri, lt, phiQA[qF]);
       O.run(sx);
       a_coins(tr, NI, om4);
-      gc::k_dotc<<<nbk((size_t)Lam * p.G * Tn * 8, 256, 4096), 256, smC>>>(p, k, erc, KC);
-      a_scd(lt, lg, HA, Lam, io, KC, eri, erg, om4, BsF, tr, o_, rps, KCs, s0, e0);
-      T *pj = rps, *pg = pj + lt, *pi_ = pg + lg;
-      E.add(pj, lt, epj);
+      // KC: the keys at all 2^lI absolute positions: the prefix's below p0, the chunk's own from p0
+      // to p0 + T - 1, 0 elsewhere.
+      if (lI > lt) CK(cudaMemsetAsync(KC, 0, ((size_t)Lam * p.G << lI) * sizeof(T), 0));
+      if (kP)
+        gc::k_dotc<<<nbk((size_t)Lam * p.G * p.PR * 8, 256, 4096), 256, smC>>>(p, kP, erc, KC, p.PR, 1 << lI, 0);
+      gc::k_dotc<<<nbk((size_t)Lam * p.G * Tn * 8, 256, 4096), 256, smC>>>(p, k, erc, KC, Tn, 1 << lI, p.p0);
+      a_scd(lI, lg, HA, Lam, io, KC, eri, erg, om4, BsF, tr, o_, rps, KCs, s0, e0, lt);
+      T *pj = rps, *pg = pj + lI, *pi_ = pg + lg;
+      E.add(pj + (lI - lt), lt, epj);
       E.add(pi_, lt, phiAH[nKF + 4]);
       E.add(pg, lg, epg);
       E.run();
+      k_eqAt<<<1, 1>>>(pj, lI - lt, p.p0 >> lt, ownJ);
       wait(sx, rec(s0));
       O.add(loF, ls, epj, lt, phiQA[qJ]);
       O.run(sx);
       tabs(A_AH, 1, &phiAH[nKF + 4], WAH + (size_t)(nKF + 4) * eAH, eAH, s0, e0);
-      k_ibs<<<nbk((size_t)NI * lt), 256>>>(p, WAH + (size_t)(nKF + 4) * eAH, epg, ibs);
-      a_scd_end(lt, lg, HA, Lam, KCs, ibs, om4, ri, rg, rps, cyD, tr, s0, e0);
-      o_ += a_scd_nout(lt, lg, Lam, NI);
+      k_ibs<<<nbk((size_t)NI * lI), 256>>>(p, WAH + (size_t)(nKF + 4) * eAH, epg, ibs);
+      a_scd_end(lI, lg, HA, Lam, KCs, ibs, om4, ri, rg, rps, cyD, tr, s0, e0, lt);
+      o_ += a_scd_nout(lI, lg, Lam, NI, lt);
       tabs(A_QA, nQA, phiQA.data(), WQA, eQA, sx, &engX);
       a_coins(tr, NI, om5);
       const gc::SrcH sH{p, io};

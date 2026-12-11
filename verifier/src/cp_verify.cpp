@@ -194,6 +194,9 @@ static int GCL = 0;
 // The optional line "exr 1" or "exr 2" puts each routed expert's weights in whole rows of W (its
 // index takes no column bits): docs/format/11-5-weights-in-the-table.md. 0: the line is absent.
 static int EXR = 0;
+// The optional line "lP n" gives each attention segment the prefix region R of 2^n key positions,
+// for chunked sessions: docs/chunked-sessions-design.md, 3.3.1. 0: the line is absent.
+static int LP = 0;
 // Table FS: docs/format/FORMAT.md, "The digests", Sigmoid.
 static int sigmoidClampTableEntry(int t);
 // Table SILU: docs/format/FORMAT.md, "The digests", SiLU; the callers add the 4096.
@@ -1034,7 +1037,7 @@ static void polScan(PolScan &PS, const string &polB) {
       /* Optional line "lidb": verifier/docs/parameter-file.md, "9. Optional lines"; on defaults,
        * "Syntax". */
       if (!strncmp(line, "lidb ", 5)) {
-        if (!llSeen || lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || EXR || tblAt ||
+        if (!llSeen || lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || EXR || LP || tblAt ||
             !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned())
           refuse("policy-lidb");
         oneSpelling();
@@ -1048,7 +1051,7 @@ static void polScan(PolScan &PS, const string &polB) {
        * "9. Optional lines". That it is above nmin is tested after the scan (`polLayout`), where
        * the statement's words are read, and before anything is sized by it. */
       if (!strncmp(line, "nminH ", 6)) {
-        if (!llSeen || !lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || EXR || tblAt ||
+        if (!llSeen || !lidbSeen || nminHSeen || egSeen || smaxSeen || RCL || GCL || xlSeen || EXR || LP || tblAt ||
             !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned())
           refuse("policy-nminH");
         oneSpelling();
@@ -1061,7 +1064,7 @@ static void polScan(PolScan &PS, const string &polB) {
        * verifier/docs/parameter-file.md, "9. Optional lines"; on defaults, "Syntax". */
       if (!strncmp(line, "eg ", 3) || !strncmp(line, "smax ", 5)) {
         const bool isEg = line[0] == 'e';
-        if (!llSeen || smaxSeen || (isEg && egSeen) || RCL || GCL || xlSeen || EXR || tblAt ||
+        if (!llSeen || smaxSeen || (isEg && egSeen) || RCL || GCL || xlSeen || EXR || LP || tblAt ||
             !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned())
           refuse("policy-gate-table");
         oneSpelling();
@@ -1073,7 +1076,7 @@ static void polScan(PolScan &PS, const string &polB) {
       }
       // Optional line "rcl 1": verifier/docs/parameter-file.md, "9. Optional lines".
       if (!strncmp(line, "rcl ", 4)) {
-        if (!llSeen || RCL || GCL || xlSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() ||
+        if (!llSeen || RCL || GCL || xlSeen || EXR || LP || tblAt || !polCalls.empty() || !polCallsA.empty() ||
             !polCallsH.empty() || !scanned() || val != 1)
           refuse("policy-rcl");
         oneSpelling();
@@ -1082,7 +1085,7 @@ static void polScan(PolScan &PS, const string &polB) {
       }
       // Optional line "gcl 1": verifier/docs/parameter-file.md, "9. Optional lines".
       if (!strncmp(line, "gcl ", 4)) {
-        if (!llSeen || GCL || xlSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() ||
+        if (!llSeen || GCL || xlSeen || EXR || LP || tblAt || !polCalls.empty() || !polCallsA.empty() ||
             !polCallsH.empty() || !scanned() || val != 1)
           refuse("policy-gcl");
         oneSpelling();
@@ -1092,7 +1095,7 @@ static void polScan(PolScan &PS, const string &polB) {
       /* Optional line "xl 5": verifier/docs/parameter-file.md, "9. Optional lines" and
        * "The optional lines on the model's arithmetic". */
       if (!strncmp(line, "xl ", 3)) {
-        if (!llSeen || xlSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() ||
+        if (!llSeen || xlSeen || EXR || LP || tblAt || !polCalls.empty() || !polCallsA.empty() ||
             !polCallsH.empty() || !scanned())
           refuse("policy-xl");
         oneSpelling();
@@ -1104,11 +1107,21 @@ static void polScan(PolScan &PS, const string &polB) {
       /* Optional line "exr 1" or "exr 2", after xl: docs/format/11-5-weights-in-the-table.md and
        * docs/chunked-sessions-design.md. */
       if (!strncmp(line, "exr ", 4)) {
-        if (!llSeen || EXR || tblAt || !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned() ||
+        if (!llSeen || EXR || LP || tblAt || !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned() ||
             val < 1 || val > 2)
           refuse("policy-exr");
         oneSpelling();
         EXR = (int)val;
+        continue;
+      }
+      /* Optional line "lP n", after exr: docs/chunked-sessions-design.md, 3.3.1. AFork::shape()
+       * tests n against lt and lB. */
+      if (!strncmp(line, "lP ", 3)) {
+        if (!llSeen || LP || tblAt || !polCalls.empty() || !polCallsA.empty() || !polCallsH.empty() || !scanned() ||
+            val < 1 || val > 15)
+          refuse("policy-lP");
+        oneSpelling();
+        LP = (int)val;
         continue;
       }
       /* Optional lines with the digests of the four public tables, DW words each:
@@ -1911,8 +1924,8 @@ static int runStage(const StageInputs &in) {
   vector<AttentionSubProof> AH2(NGr);
   {
     vector<ACfg::Line> lines;
-    const std::map<string, int> sn = {{"RM", sRM}, {"RD", sRD}, {"FM", sFM}, {"FD", sFD},
-                                      {"WL", sWL}, {"WH", sWH}, {"IX", sIX}};
+    const std::map<string, int> sn = {{"RM", sRM}, {"RD", sRD}, {"FM", sFM}, {"FD", sFD}, {"WL", sWL},
+                                      {"WH", sWH}, {"IX", sIX}, {"RR", sRR}, {"FR", sFR}};
     // Every line gives at least one expanded call, and at most twelve are accepted below. The
     // count is taken here, since the loop compares each name with all names before it.
     if (polCallsA.size() > 12) refuse("policy-call-list-A");
@@ -1932,7 +1945,7 @@ static int runStage(const StageInputs &in) {
     }
     if (lines.empty()) refuse("policy-call-list-A"); // the list has no default
     {
-      const char *nmS[7] = {"RM", "RD", "FM", "FD", "WL", "WH", "IX"};
+      const char *nmS[9] = {"RM", "RD", "FM", "FD", "WL", "WH", "IX", "RR", "FR"};
       string s;
       for (auto &L : lines) {
         s += "callA " + L.name + " " + L.kind;
@@ -1953,6 +1966,8 @@ static int runStage(const StageInputs &in) {
       ACfg &c = A.cf;
       c.lt = lt;
       c.lB = (int)h.lB;
+      c.lP = LP;
+      c.p0 = 0; // a single request, or chunk 0 of a session
       c.H = h.H;
       c.lgk = clog2(h.Gk);
       c.ldh = ldh;

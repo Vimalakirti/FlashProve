@@ -115,7 +115,7 @@ __global__ void k_ibval(AP p, const T *U, const T *wp, const int *in, int cnt, c
     int x = y / p.G, g = y % p.G;
     s = FA(s,
            FM_(FM_(wp[x], eg[g]),
-               U[(size_t)8 * p.Lam * p.H + (size_t)(in[x] / p.HA) * p.lt * p.H + kp * p.H + g * p.HA + in[x] % p.HA]));
+               U[(size_t)8 * p.Lam * p.H + (size_t)(in[x] / p.HA) * p.lI * p.H + kp * p.H + g * p.HA + in[x] % p.HA]));
   }
   s = blk_sum(s);
   if (!threadIdx.x) o[kp] = s;
@@ -123,12 +123,12 @@ __global__ void k_ibval(AP p, const T *U, const T *wp, const int *in, int cnt, c
 // o[in lt + kappa] = sum_g eg[g] U[8 Lam H + (lam lt + kappa) H + h], in < Lam HA, kappa < lt:
 // the entries that k_ibval() reads, summed over g only.
 __global__ void k_ibs(AP p, const T *U, const T *eg, T *o) {
-  GSA(y, (size_t)p.Lam * p.HA * p.lt) {
-    int kp = y % p.lt, in = (int)(y / p.lt);
+  GSA(y, (size_t)p.Lam * p.HA * p.lI) {
+    int kp = y % p.lI, in = (int)(y / p.lI);
     T s = F::zero();
     for (int g = 0; g < p.G; g++)
       s = FA(s, FM_(eg[g],
-                    U[(size_t)8 * p.Lam * p.H + (size_t)(in / p.HA) * p.lt * p.H + kp * p.H + g * p.HA + in % p.HA]));
+                    U[(size_t)8 * p.Lam * p.H + (size_t)(in / p.HA) * p.lI * p.H + kp * p.H + g * p.HA + in % p.HA]));
     o[y] = s;
   }
 }
@@ -312,8 +312,14 @@ __global__ void k_sends(Tr *tr, SdJobs J, T *out) {
   }
   *tr = t;
 }
-// Sets the tile (I, J) of slot sl of region D (dg nonzero: I = J) or M (J < I). False: empty slot.
+// Sets the tile (I, J) of slot sl of region D (dg 1: I = J), M (dg 0: J < I) or R (dg 2: the
+// prefix, sl = I nTP + J). False: empty slot.
 __device__ __forceinline__ bool slotIJ(const AP &p, int dg, int sl, int &I, int &J) {
+  if (dg == 2) {
+    I = sl >> p.lnTP;
+    J = sl & (p.nTP - 1);
+    return true;
+  }
   if (dg) {
     I = J = sl;
     return true;
@@ -343,10 +349,19 @@ __device__ __forceinline__ T eqv(const T *z, int n, int a) {
 // sums over tile row I and tile column J. zP has lnT coordinates in region D (dg nonzero), else
 // 2 lnT - 1. Launch with one block and, if dg is 0, dynamic shared memory for hP + nT elements.
 // The loop form is public: the block-stride loop: CUDA Programming Guide (cited at k_planes()).
+// Region R (dg 2): zP has lnT + lnTP coordinates, wt[I nTP + J] = eq(zP, (I, J)), WI[I] = eq(zP's
+// first lnT, I) (the sum over J of eq is 1) and WJ[J] = eq(zP's last lnTP, J): WJ has nTP entries.
 __global__ void k_slots(AP p, int dg, const T *zP, T *wt, T *WI, T *WJ) {
   extern __shared__ __align__(16) char sm_[];
   T *eP = (T *)sm_, *eS = eP + p.hP;
   const int nT = p.nT, lnT = p.lnT, tid = threadIdx.x;
+  if (dg == 2) {
+    for (int I = tid; I < nT; I += blockDim.x) WI[I] = eqv(zP, lnT, I);
+    for (int J = tid; J < p.nTP; J += blockDim.x) WJ[J] = eqv(zP + lnT, p.lnTP, J);
+    __syncthreads();
+    for (int sl = tid; sl < nT * p.nTP; sl += blockDim.x) wt[sl] = F::mul(WI[sl >> p.lnTP], WJ[sl & (p.nTP - 1)]);
+    return;
+  }
   if (dg) {
     for (int I = tid; I < nT; I += blockDim.x) {
       const T w = eqv(zP, lnT, I);
@@ -382,7 +397,7 @@ __global__ void k_slots(AP p, int dg, const T *zP, T *wt, T *WI, T *WJ) {
 // wv[sl] = eih[I] for slot sl's tile (I, J), or 0 on an empty slot. Launch with one block.
 // The loop form is public: the block-stride loop: CUDA Programming Guide (cited at k_planes()).
 __global__ void k_slotI(AP p, int dg, const T *eih, T *wv) {
-  const int nsl = dg ? p.nT : p.hP * p.nT;
+  const int nsl = dg == 2 ? p.nT * p.nTP : dg ? p.nT : p.hP * p.nT;
   for (int sl = threadIdx.x; sl < nsl; sl += blockDim.x) {
     int I, J;
     wv[sl] = slotIJ(p, dg, sl, I, J) ? eih[I] : F::zero();
@@ -423,16 +438,18 @@ __device__ __forceinline__ void s4xor(S4 &s, int w) {
 // https://www.enseignement.polytechnique.fr/profs/informatique/Eric.Goubault/Cours09/CUDA/
 // SC07_CUDA_5_Optimization_Harris.pdf.
 // The compiler hint is public: __launch_bounds__: NVIDIA's Best Practices Guide (cited at k_eqs()).
-__global__ void __launch_bounds__(256) k_foldtile(AP p, const i16 *__restrict__ x, int nh_, const T *el, T *o) {
+// x has Tx tokens per layer in nTx tiles: T and nT for the chunk's own, PR and nTP for the prefix.
+__global__ void __launch_bounds__(256)
+    k_foldtile(AP p, const i16 *__restrict__ x, int nh_, const T *el, T *o, int Tx, int nTx) {
   extern __shared__ __align__(16) char sm_[];
   SL *le = (SL *)sm_;
   for (int l = threadIdx.x; l < p.B; l += 256) le[l] = ga::limbs_of(el[l]);
   __syncthreads();
-  const size_t n = (size_t)p.Lam * nh_ * p.nT * p.dh, rs = (size_t)nh_ * p.dh;
+  const size_t n = (size_t)p.Lam * nh_ * nTx * p.dh, rs = (size_t)nh_ * p.dh;
   GSA(y, n) {
-    const int c = y % p.dh, I = (int)(y / p.dh) % p.nT, h = (int)(y / p.dh / p.nT) % nh_,
-              lam = (int)(y / p.dh / p.nT / nh_);
-    const i16 *s = x + ((size_t)lam * p.T + (size_t)I * p.B) * rs + (size_t)h * p.dh + c;
+    const int c = y % p.dh, I = (int)(y / p.dh) % nTx, h = (int)(y / p.dh / nTx) % nh_,
+              lam = (int)(y / p.dh / nTx / nh_);
+    const i16 *s = x + ((size_t)lam * Tx + (size_t)I * p.B) * rs + (size_t)h * p.dh + c;
     S4 a = ga::i4zero();
     for (int l = 0; l < p.B; l++) s4mac(a, le[l], s[(size_t)l * rs]);
     st16(o + y, s4red(a));
@@ -446,19 +463,25 @@ __global__ void __launch_bounds__(256) k_foldtile(AP p, const i16 *__restrict__ 
 // The compiler hints and the loop forms are public: __launch_bounds__: NVIDIA's Best Practices
 // Guide (cited at k_eqs()); #pragma unroll: CUDA Programming Guide (cited at s4xor()); the
 // grid-stride loop (cited at k_outers()); the block-stride loop (cited at k_planes()).
-__global__ void __launch_bounds__(256) k_dotc(AP p, const i16 *__restrict__ x, const T *ec, T *o) {
+// Tx: tokens per layer of x, T for the chunk's own, PR for the prefix; o then has Tx per (lam, g).
+// With To > Tx, o has To entries per (lam, g) and x's go to o's entries x0 .. x0 + Tx - 1 (the SCD's
+// keys at absolute positions); the caller zeroes the rest.
+__global__ void __launch_bounds__(256)
+    k_dotc(AP p, const i16 *__restrict__ x, const T *ec, T *o, int Tx, int To = 0, int x0 = 0) {
   extern __shared__ __align__(16) char sm_[];
   SL *le = (SL *)sm_;
   for (int c = threadIdx.x; c < p.dh; c += 256) le[c] = ga::limbs_of(ec[c]);
   __syncthreads();
-  const size_t n = (size_t)p.Lam * p.G * p.T * 8;
+  if (!To) To = Tx;
+  const size_t n = (size_t)p.Lam * p.G * Tx * 8;
   for (size_t q = blockIdx.x * (size_t)256 + threadIdx.x; q < ((n + 255) / 256) * 256; q += (size_t)gridDim.x * 256) {
-    const size_t y = q >> 3;
+    size_t y = q >> 3;
     const int u = q & 7;
     S4 a = ga::i4zero();
     if (q < n) {
-      const int j = y % p.T, g = (int)(y / p.T) % p.G, lam = (int)(y / p.T / p.G);
-      const i16 *s = x + ((size_t)lam * p.T + j) * p.dkv + (size_t)g * p.dh;
+      const int j = y % Tx, g = (int)(y / Tx) % p.G, lam = (int)(y / Tx / p.G);
+      y = ((size_t)lam * p.G + g) * To + x0 + j;
+      const i16 *s = x + ((size_t)lam * Tx + j) * p.dkv + (size_t)g * p.dh;
       for (int c = u; c < p.dh; c += 8) s4mac(a, le[c], s[c]);
     }
 #pragma unroll
@@ -538,10 +561,12 @@ __global__ void __launch_bounds__(256)
   extern __shared__ __align__(16) char sm_[];
   F::SP *le = (F::SP *)sm_;
   T *red = (T *)(le + p.B);
-  const int nsl = dg ? p.nT : p.hP * p.nT, B = p.B, n0 = dg ? p.nD : p.nM, tid = threadIdx.x;
+  const int nsl = dg == 2 ? p.nT * p.nTP : dg ? p.nT : p.hP * p.nT, B = p.B,
+            n0 = dg == 2 ? p.nR : dg ? p.nD : p.nM, tid = threadIdx.x;
   for (int l = tid; l < B; l += 256) le[l] = F::sprep(eil[l]);
   __syncthreads();
-  const size_t pstr = (size_t)p.Lam * p.HA << n0, b0 = dg ? ((size_t)(5 * p.Lam * p.HA) << p.nM) : 0;
+  const size_t NI5 = (size_t)(5 * p.Lam * p.HA), pstr = (size_t)p.Lam * p.HA << n0,
+               b0 = dg == 2 ? (NI5 << p.nM) + (NI5 << p.nD) : dg ? (NI5 << p.nM) : 0;
   const int ng = B >= 256 ? 1 : 256 / B;
   for (size_t tl = blockIdx.x; tl < (size_t)cnt * p.G * nsl; tl += gridDim.x) {
     const int bi = (int)(tl / ((size_t)p.G * nsl));
@@ -571,7 +596,7 @@ struct Src4 {
   AP p;
   int dg, lsl;
   const int *in;
-  const T *qf, *kf; // from `k_foldtile`; x = (g | slot | c), high bits first
+  const T *qf, *kf; // from `k_foldtile`; x = (g | slot | c), high bits first. Region R: kf has nTP tiles
   __device__ __forceinline__ T A(int b, size_t x) const {
     const int c = (int)x & (p.dh - 1), sl = (int)(x >> p.ldh) & ((1 << lsl) - 1), g = (int)(x >> (p.ldh + lsl));
     int I, J;
@@ -583,7 +608,7 @@ struct Src4 {
     const int c = (int)x & (p.dh - 1), sl = (int)(x >> p.ldh) & ((1 << lsl) - 1), g = (int)(x >> (p.ldh + lsl));
     int I, J;
     if (!slotIJ(p, dg, sl, I, J)) return F::zero();
-    return ld16(kf + (((size_t)(in[b] / p.HA) * p.G + g) * p.nT + J) * p.dh + c);
+    return ld16(kf + (((size_t)(in[b] / p.HA) * p.G + g) * (dg == 2 ? p.nTP : p.nT) + J) * p.dh + c);
   }
 };
 struct SrcE {
@@ -603,14 +628,14 @@ struct SrcV {
   AP p;
   int dg, lsl;
   const int *in;
-  const T *AV, *n2b, *gam; // x = (g | slot | jl), high bits first; B = gam + n2b; empty slot: gam
+  const T *AV, *n2b, *gam; // x = (g | slot | jl), high bits first; B = gam + n2b; empty slot: gam. R: PR per (lam, g)
   __device__ __forceinline__ T A(int b, size_t x) const { return ld16(AV + ((size_t)b << (p.lgk + lsl + p.lB)) + x); }
   __device__ __forceinline__ T B(int b, size_t x) const {
     const int jl = (int)x & (p.B - 1), sl = (int)(x >> p.lB) & ((1 << lsl) - 1), g = (int)(x >> (p.lB + lsl));
     int I, J;
     const T gm = *gam;
     if (!slotIJ(p, dg, sl, I, J)) return gm;
-    return F::add(gm, ld16(n2b + ((size_t)(in[b] / p.HA) * p.G + g) * p.T + J * p.B + jl));
+    return F::add(gm, ld16(n2b + ((size_t)(in[b] / p.HA) * p.G + g) * (dg == 2 ? p.PR : p.T) + J * p.B + jl));
   }
 };
 struct SrcF {
@@ -619,6 +644,13 @@ struct SrcF {
   const i16 *q, *k;
   // x = (i | g | c), high bits first; xt = (i | g). A row: the dh values of one xt. b = lam HA + a.
   const int *io;
+  // The prefix's keys [lam][PR][dkv], read at positions below p0 (null while p0 = 0). io holds
+  // absolute positions: the chunk's own key t is at p0 + t.
+  const i16 *kP = nullptr;
+  __device__ __forceinline__ const i16 *key(int lam, int row, int g) const {
+    if (row < p.p0) return kP + ((size_t)lam * p.PR + index_below(row, p.PR, INDEX_ARG_MAX)) * p.dkv + (size_t)g * p.dh;
+    return k + ((size_t)lam * p.T + index_below(row - p.p0, p.T, INDEX_ARG_MAX)) * p.dkv + (size_t)g * p.dh;
+  }
   __device__ __forceinline__ const i16 *Ar(int b, size_t xt) const {
     const int g = (int)xt & (p.G - 1), i = (int)(xt >> p.lgk);
     return q + ((size_t)(b / p.HA) * p.T + i) * p.dq + (size_t)(g * p.HA + b % p.HA) * p.dh;
@@ -626,7 +658,7 @@ struct SrcF {
   __device__ __forceinline__ const i16 *Br(int b, size_t xt) const {
     const int g = (int)xt & (p.G - 1), i = (int)(xt >> p.lgk), lam = b / p.HA;
     const int row = io[((size_t)lam * p.H + g * p.HA + b % p.HA) * p.T + i];
-    return k + ((size_t)lam * p.T + index_below(row, p.T, INDEX_ARG_MAX)) * p.dkv + (size_t)g * p.dh;
+    return key(lam, row, g);
   }
   __device__ __forceinline__ int Ai(int b, size_t x) const {
     const int c = (int)x & (p.dh - 1), g = (int)(x >> p.ldh) & (p.G - 1), i = (int)(x >> (p.ldh + p.lgk));
@@ -636,17 +668,17 @@ struct SrcF {
     const int c = (int)x & (p.dh - 1), g = (int)(x >> p.ldh) & (p.G - 1), i = (int)(x >> (p.ldh + p.lgk)),
               lam = b / p.HA;
     const int row = io[((size_t)lam * p.H + g * p.HA + b % p.HA) * p.T + i];
-    return k[((size_t)lam * p.T + index_below(row, p.T, INDEX_ARG_MAX)) * p.dkv + (size_t)g * p.dh + c];
+    return key(lam, row, g)[c];
   }
 };
 struct SrcH {
   static constexpr bool INT = true, ROW = false;
   AP p;
-  // x = (i | g | kappa), high bits first, kappa of 4 bits. Ai: bit kappa of io, 0 if kappa >= lt.
+  // x = (i | g | kappa), high bits first, kappa of 4 bits. Ai: bit kappa of io, 0 if kappa >= lI.
   const int *io;
   __device__ __forceinline__ int Ai(int b, size_t x) const {
     const int kp = (int)x & 15, g = (int)(x >> 4) & (p.G - 1), i = (int)(x >> (4 + p.lgk));
-    return kp < p.lt ? (io[((size_t)(b / p.HA) * p.H + g * p.HA + b % p.HA) * p.T + i] >> kp) & 1 : 0;
+    return kp < p.lI ? (io[((size_t)(b / p.HA) * p.H + g * p.HA + b % p.HA) * p.T + i] >> kp) & 1 : 0;
   }
   __device__ __forceinline__ int Bi(int b, size_t x) const { return Ai(b, x) - 1; }
 };

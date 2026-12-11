@@ -13,6 +13,14 @@
 struct AOff {
   u16 *kr[16] = {}, *kf[16] = {}; // null where unused: a launch copies all entries to the GPU
 };
+// Region R (AP::lP > 0): its keys of segments RR (kr) and FR (kf) by layer, each piece's offsets
+// oR, oF in them, and the prefix's keys and values below p0 as limb planes: K0, K1 [lam][PR][dkv],
+// vt [limb][lam][dkv][PR]. All null without region R; the limb planes are null while p0 = 0.
+struct ARegR {
+  AOff k;
+  const size_t *oR = nullptr, *oF = nullptr;
+  const i8 *K0 = nullptr, *K1 = nullptr, *vt = nullptr;
+};
 // Balanced byte limb l of v: v = sum_l 256^l limb_l, limbs in [-128, 127].
 __device__ __forceinline__ int a_limb(I64 v, int l) {
   int b = 0;
@@ -104,6 +112,12 @@ __device__ __forceinline__ size_t a_pos(const AP &p, int g, int i, int j, bool &
 // Region M packs tile rows I and nT - 1 - I into one slot row of nT slots; the last has no tile.
 // Fills these empty slots with what gfk::k_records writes for a gap (row maximum minus score) of
 // u0 2^sh, sh = shl[lam]: r = 2^sh, d = 1, e = 0 in the byte planes of `as`; r, f = u0 in kr, kf.
+// Region R's index of score (i, j), j a prefix position: (((g nT + I) nTP + J) B + il) B + jl.
+__device__ __forceinline__ size_t a_posR(const AP &p, int g, int i, int j) {
+  const int I = i >> p.lB, J = j >> p.lB, il = i & (p.B - 1), jl = j & (p.B - 1);
+  const size_t sl = ((size_t)g * p.nT + I) * p.nTP + J;
+  return (sl << (2 * p.lB)) + ((size_t)il << p.lB) + jl;
+}
 __global__ void k_empty(AP p, const int *shl, i8 *as, AOff kM, const size_t *oRM, const size_t *oFM) {
   const int BB = p.B * p.B;
   const size_t NI = (size_t)p.Lam * p.HA, n = NI * p.G * p.hP * BB, ps = NI << p.nM;
@@ -142,13 +156,13 @@ static inline void a_scores_values(const APlan &P, const int *shl, const i8 *Q0,
                                    const i8 *K1, const i8 *vt, const int *Tt, int *mo, int *io, int *Zo, i16 *o,
                                    u32 *rem, i8 *as, const AOff &kM, const AOff &kD, const size_t *oRM,
                                    const size_t *oFM, const size_t *oRD, const size_t *oFD, u32 *err, void *room,
-                                   cudaStream_t st, bool keys = true) {
+                                   cudaStream_t st, bool keys = true, const ARegR &rg = ARegR()) {
   const AP &p = P.p;
   if (keys) // without keys nothing reads the empty slots
     gf::k_empty<<<nbk((size_t)p.Lam * p.HA * p.G * p.hP * p.B * p.B, 256, 4096), 256, 0, st>>>(p, shl, as, kM, oRM,
                                                                                                oFM);
   gfk::scores_values(p, keys, shl, Q0, Q1, K0, K1, vt, Tt, mo, io, Zo, o, rem, as, kM, kD, oRM, oFM, oRD, oFD, err,
-                     room, st);
+                     room, st, rg);
 }
 // Bytes that a_forward() needs at ws: the limb planes of q, k and v, then gfk::room_bytes(p).
 static inline size_t a_forward_scratch(const AP &p) {
@@ -296,9 +310,10 @@ __global__ void k_post_rows(AP p, const int *mo, const int *io, const int *Zo, i
       ah[((size_t)(l * Lam + lam) * H + h) * T + t] = (i8)a_limb(m, l);
       ah[((size_t)4 * Lam * H + (size_t)(l * Lam + lam) * H + h) * T + t] = (i8)a_limb(Z, l);
     }
-    for (int kp = 0; kp < p.lt; kp++)
-      ah[((size_t)8 * Lam * H + (size_t)lam * p.lt * H + kp * H + h) * T + t] = (i8)((id >> kp) & 1);
-    kW[offIX[lam * HA + a] + (size_t)g * T + t] = (u16)((t - id) << (16 - p.lt));
+    // id is an absolute position, lI bits; the query's is p0 + t.
+    for (int kp = 0; kp < p.lI; kp++)
+      ah[((size_t)8 * Lam * H + (size_t)lam * p.lI * H + kp * H + h) * T + t] = (i8)((id >> kp) & 1);
+    kW[offIX[lam * HA + a] + (size_t)g * T + t] = (u16)((p.p0 + t - id) << (16 - p.lI));
   }
 }
 } // namespace gf
@@ -319,7 +334,8 @@ static inline void a_forward_all(const APlan &P, const int *shl, const i16 *q, c
                                  const int *Tt, int *mo, int *io, int *Zo, i16 *o, u32 *rem, i8 *as, const AOff &kM,
                                  const AOff &kD, const size_t *oRM, const size_t *oFM, const size_t *oRD,
                                  const size_t *oFD, i8 *ah, i8 *ao, i8 *qa, u16 *kW, u16 *kH, const size_t *oWL,
-                                 const size_t *oWH, const size_t *oIX, u32 *err, void *ws, cudaStream_t st = 0) {
+                                 const size_t *oWH, const size_t *oIX, u32 *err, void *ws, cudaStream_t st = 0,
+                                 const ARegR &rg = ARegR()) {
   const AP &p = P.p;
   const int T = p.T, Lam = p.Lam, nt = (T + 63) / 64;
   const size_t nq = (size_t)Lam * T * p.dq, nk = (size_t)Lam * T * p.dkv;
@@ -330,14 +346,14 @@ static inline void a_forward_all(const APlan &P, const int *shl, const i16 *q, c
   // Public sources for reading v's limbs from qa's cells (cited at a_forward_all_scratch()).
   const i8 *vt = qa + ((size_t)2 * Lam * p.dq + (size_t)2 * Lam * p.dkv) * T;
   a_scores_values(P, shl, Q0, Q1, K0, K1, vt, Tt, mo, io, Zo, o, rem, as, kM, kD, oRM, oFM, oRD, oFD, err, K1 + nk,
-                  st);
+                  st, true, rg);
   gf::k_post_o<<<dim3(nt, (p.dq + 63) / 64, Lam), 256, 0, st>>>(p, Zo, o, rem, ao, qa, kW, kH, oWL, oWH);
   gf::k_post_rows<<<nbk((size_t)Lam * p.H * T), 256, 0, st>>>(p, mo, io, Zo, ah, kW, oIX);
   // Empty test hooks (prover/common/lie.cuh), on cells that this pass never reads.
   for (int lam = 0; lam < Lam; lam++) {
     lie::in_memory<i8>(first_layer + lam, lie::ATTENTION, lie::BIT, st, [&](long long head, long long t, long long bit) -> i8 * {
-      if (head < 0 || head >= p.H || t < 0 || t >= T || bit < 0 || bit >= p.lt) return nullptr;
-      return ah + ((size_t)8 * Lam * p.H + (size_t)lam * p.lt * p.H + (size_t)bit * p.H + (size_t)head) * T + t;
+      if (head < 0 || head >= p.H || t < 0 || t >= T || bit < 0 || bit >= p.lI) return nullptr;
+      return ah + ((size_t)8 * Lam * p.H + (size_t)lam * p.lI * p.H + (size_t)bit * p.H + (size_t)head) * T + t;
     });
     lie::in_memory<i8>(first_layer + lam, lie::ATTENTION, lie::EMPTY, st, [&](long long head, long long slot_row, long long place) -> i8 * {
       if (head < 0 || head >= p.H || slot_row < 0 || slot_row >= p.hP || place < 0 || place >= (long long)p.B * p.B) return nullptr;

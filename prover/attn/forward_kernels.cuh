@@ -77,17 +77,21 @@ static inline size_t up256(size_t n) {
   return (n + 255) / 256 * 256;
 }
 // Bytes of scratch that scores_values() needs and does not erase.
+// A row has NK = PR + T keys: with region R first the PR prefix positions, then the T own ones.
+__host__ __device__ inline size_t nkeys(const AP &p) {
+  return (size_t)(p.NK ? p.NK : p.T);
+}
 static inline size_t room_bytes(const AP &p) {
-  const size_t rows = (size_t)p.HA * std::min(p.T, ROWS);
-  return up256(rows * p.T * 4) + 2 * up256(rows * p.T) + 3 * up256(rows * p.dh * 4) + WORKSPACE + 256;
+  const size_t rows = (size_t)p.HA * std::min(p.T, ROWS), NK = nkeys(p);
+  return up256(rows * NK * 4) + 2 * up256(rows * NK) + 3 * up256(rows * p.dh * 4) + WORKSPACE + 256;
 }
 static inline Room room_at(const AP &p, void *at) {
-  const size_t rows = (size_t)p.HA * std::min(p.T, ROWS);
+  const size_t rows = (size_t)p.HA * std::min(p.T, ROWS), NK = nkeys(p);
   char *x = (char *)(((uintptr_t)at + 255) & ~(uintptr_t)255);
   Room r;
-  r.S = (int *)x, x += up256(rows * p.T * 4);
-  r.E0 = (i8 *)x, x += up256(rows * p.T);
-  r.E1 = (i8 *)x, x += up256(rows * p.T);
+  r.S = (int *)x, x += up256(rows * NK * 4);
+  r.E0 = (i8 *)x, x += up256(rows * NK);
+  r.E1 = (i8 *)x, x += up256(rows * NK);
   r.C0 = (int *)x, x += up256(rows * p.dh * 4);
   r.C1 = (int *)x, x += up256(rows * p.dh * 4);
   r.C2 = (int *)x, x += up256(rows * p.dh * 4);
@@ -107,11 +111,14 @@ struct Piece {
 __global__ void k_row_max(AP p, Piece c, const int *__restrict__ S, int *mo, int *io) {
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, n = c.n, i0 = c.i0;
   if (w >= c.heads * n) return;
-  const int i = i0 + w % n;
-  const int *s = S + (size_t)w * p.T;
+  const int i = i0 + w % n, PR = p.PR;
+  const int *s = S + (size_t)w * nkeys(p);
+  // `at` is an absolute position: prefix position j < p0, then p0 + j for the chunk's own j <= i.
   int m = INT32_MIN, at = 0;
-  for (int j = lane; j <= i; j += 32)
+  for (int j = lane; j < p.p0; j += 32)
     if (s[j] > m) m = s[j], at = j;
+  for (int j = lane; j <= i; j += 32)
+    if (s[PR + j] > m) m = s[PR + j], at = p.p0 + j;
   for (int o = 1; o < 32; o <<= 1) {
     const int m2 = __shfl_xor_sync(~0u, m, o), at2 = __shfl_xor_sync(~0u, at, o);
     if (m2 > m || (m2 == m && at2 < at)) m = m2, at = at2;
@@ -140,7 +147,7 @@ template <bool KEYS>
 __global__ void k_records(AP p, Piece c, const int *__restrict__ shl, const int *__restrict__ Tt,
                           const int *__restrict__ S, const int *__restrict__ mo, int *Zo, i8 *E0, i8 *E1, i8 *as,
                           AOff kM, AOff kD, const size_t *oRM, const size_t *oFM, const size_t *oRD,
-                          const size_t *oFD) {
+                          const size_t *oFD, ARegR rg) {
   const int w = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, n = c.n, lam = c.lam, g = c.g;
   if (w >= c.heads * n) return;
   const int h = c.h0 + w / n, i = c.i0 + w % n, in = lam * p.HA + h % p.HA, sh = shl[lam], T = p.T;
@@ -148,14 +155,21 @@ __global__ void k_records(AP p, Piece c, const int *__restrict__ shl, const int 
   const int m = mo[R], with_record = ((i >> p.lB) + 1) << p.lB;
   const u32 C = (u32)p.u0 << sh, rho = 65536u - (1u << sh), Om = (u32)(2 * p.Smax) + C, msk = (1u << sh) - 1;
   const size_t NI = (size_t)p.Lam * p.HA, psM = NI << p.nM, psD = NI << p.nD;
-  i8 *aM = as + ((size_t)in << p.nM), *aD = as + ((size_t)5 * NI << p.nM) + ((size_t)in << p.nD);
-  u16 *rM = nullptr, *fM = nullptr, *rD = nullptr, *fD = nullptr;
-  if (KEYS)
+  i8 *aM = as + ((size_t)in << p.nM), *aD = as + ((size_t)5 * NI << p.nM) + ((size_t)in << p.nD),
+     *aR = as + ((size_t)5 * NI << p.nM) + ((size_t)5 * NI << p.nD) + ((size_t)in << p.nR);
+  const size_t psR = NI << p.nR, NK = nkeys(p);
+  u16 *rM = nullptr, *fM = nullptr, *rD = nullptr, *fD = nullptr, *rR = nullptr, *fR = nullptr;
+  if (KEYS) {
     rM = kM.kr[lam] + oRM[in], fM = kM.kf[lam] + oFM[in], rD = kD.kr[lam] + oRD[in], fD = kD.kf[lam] + oFD[in];
+    if (p.lP) rR = rg.k.kr[lam] + rg.oR[in], fR = rg.k.kf[lam] + rg.oF[in];
+  }
   int Z = 0;
-  for (int j = 4 * lane; j < T; j += 128) {
-    const size_t x = (size_t)w * T + j;
-    if (j >= with_record) {
+  // Column x0 is prefix position x0 if x0 < PR (region R), else the chunk's own position x0 - PR.
+  for (int x0 = 4 * lane; x0 < (int)NK; x0 += 128) {
+    const bool pre = x0 < p.PR;
+    const int j = pre ? x0 : x0 - p.PR;
+    const size_t x = (size_t)w * NK + x0;
+    if (!pre && j >= with_record) {
       *(u32 *)(E0 + x) = 0;
       *(u32 *)(E1 + x) = 0;
       continue;
@@ -166,7 +180,8 @@ __global__ void k_records(AP p, Piece c, const int *__restrict__ shl, const int 
     int lo[4], hi[4];
 #pragma unroll
     for (int q = 0; q < 4; q++) {
-      const u32 Dp = (u32)(m - s[q]) + (j + q <= i ? 0u : Om);
+      // Masked: an own position after i, or a prefix position from p0 on (its key is 0).
+      const u32 Dp = (u32)(m - s[q]) + ((pre ? j + q < p.p0 : j + q <= i) ? 0u : Om);
       if (Dp < C) {
         r_[q] = Dp & msk;
         d_[q] = 0;
@@ -180,19 +195,20 @@ __global__ void k_records(AP p, Piece c, const int *__restrict__ shl, const int 
         f_[q] = p.u0 + hh;
       }
       // lie::RECORD lowers f by `steps`. D = f 2^sh + r holds; only flag d = 0 is false: r >= 2^sh.
-      if (const u32 steps = lie::at(lie::RECORD, h, i, 0u, j + q))
+      // The test hooks name the chunk's own positions only.
+      if (const u32 steps = pre ? 0u : lie::at(lie::RECORD, h, i, 0u, j + q))
         if (Dp < C && f_[q] >= steps) f_[q] -= steps, r_[q] += steps << sh, e_[q] = (u32)Tt[f_[q]];
-      e_[q] = lie::at(lie::WEIGHT, h, i, e_[q], j + q); // test hook: a changed e makes (f, e) false
+      if (!pre) e_[q] = lie::at(lie::WEIGHT, h, i, e_[q], j + q); // test hook: a changed e makes (f, e) false
       Z += (int)e_[q];
       limb2((int)e_[q], lo[q], hi[q]);
     }
     *(uchar4 *)(E0 + x) = make_uchar4((u8)lo[0], (u8)lo[1], (u8)lo[2], (u8)lo[3]);
     *(uchar4 *)(E1 + x) = make_uchar4((u8)hi[0], (u8)hi[1], (u8)hi[2], (u8)hi[3]);
     if (KEYS) {
-      bool dg;
-      const size_t pos = a_pos(p, g, i, j, dg);
-      i8 *A = (dg ? aD : aM) + pos;
-      const size_t ps = dg ? psD : psM;
+      bool dg = false;
+      const size_t pos = pre ? gf::a_posR(p, g, i, j) : a_pos(p, g, i, j, dg);
+      i8 *A = (pre ? aR : dg ? aD : aM) + pos;
+      const size_t ps = pre ? psR : dg ? psD : psM;
       *(uchar4 *)A = make_uchar4((u8)((r_[0] & 255) ^ 128), (u8)((r_[1] & 255) ^ 128), (u8)((r_[2] & 255) ^ 128),
                                  (u8)((r_[3] & 255) ^ 128));
       *(uchar4 *)(A + ps) = make_uchar4((u8)((r_[0] >> 8) - 128), (u8)((r_[1] >> 8) - 128), (u8)((r_[2] >> 8) - 128),
@@ -201,8 +217,8 @@ __global__ void k_records(AP p, Piece c, const int *__restrict__ shl, const int 
       *(uchar4 *)(A + 3 * ps) = make_uchar4((u8)((e_[0] & 255) ^ 128), (u8)((e_[1] & 255) ^ 128),
                                             (u8)((e_[2] & 255) ^ 128), (u8)((e_[3] & 255) ^ 128));
       *(uchar4 *)(A + 4 * ps) = make_uchar4((u8)(e_[0] >> 8), (u8)(e_[1] >> 8), (u8)(e_[2] >> 8), (u8)(e_[3] >> 8));
-      *(ushort4 *)((dg ? rD : rM) + pos) = make_ushort4((u16)r_[0], (u16)r_[1], (u16)r_[2], (u16)r_[3]);
-      *(ushort4 *)((dg ? fD : fM) + pos) = make_ushort4((u16)f_[0], (u16)f_[1], (u16)f_[2], (u16)f_[3]);
+      *(ushort4 *)((pre ? rR : dg ? rD : rM) + pos) = make_ushort4((u16)r_[0], (u16)r_[1], (u16)r_[2], (u16)r_[3]);
+      *(ushort4 *)((pre ? fR : dg ? fD : fM) + pos) = make_ushort4((u16)f_[0], (u16)f_[1], (u16)f_[2], (u16)f_[3]);
     }
   }
   for (int o = 1; o < 32; o <<= 1) Z += __shfl_xor_sync(~0u, Z, o);
@@ -231,8 +247,16 @@ static inline void scores_values(const AP &p, bool keys, const int *shl, const i
                                  const i8 *K1, const i8 *vt, const int *Tt, int *mo, int *io, int *Zo, i16 *o,
                                  u32 *rem, i8 *as, const AOff &kM, const AOff &kD, const size_t *oRM,
                                  const size_t *oFM, const size_t *oRD, const size_t *oFD, u32 *err, void *room,
-                                 cudaStream_t st) {
+                                 cudaStream_t st, const ARegR &rg) {
   const Room r = room_at(p, room);
+  const int NK = (int)nkeys(p), PR = p.PR;
+  // Prefix keys and values are read only below p0; without them (p0 = 0) the prefix columns of S
+  // are 0, and k_records() masks them all.
+  const bool prefix = p.lP && p.p0 > 0;
+  if (p.lP && p.p0 > 0 && (!rg.K0 || !rg.K1 || !rg.vt)) {
+    printf("attention: internal error: region R from p0 = %d on needs the prefix's keys and values\n", p.p0);
+    exit(4);
+  }
   const blas::Borrowed lent(st, r.work, WORKSPACE);
   const int T = p.T, dh = p.dh, heads = T <= ROWS ? p.HA : 1; // heads are contiguous in Q0, Q1
   const i8 *Q[2] = {Q0, Q1}, *K[2] = {K0, K1}, *E[2] = {r.E0, r.E1};
@@ -253,26 +277,38 @@ static inline void scores_values(const AP &p, bool keys, const int *shl, const i
         const int g_read = named >= 0 && named < p.G ? (int)named : c.g;
         // S = sum over x, y of 256^(x + y) (byte x of q) (byte y of k); the sum fits in 32 bits.
         for (int x = 0; x < 2; x++)
-          for (int y = 0; y < 2; y++)
-            blas::gemm_tn(lent.handle, T, rows, dh, K[y] + (size_t)lam * T * p.dkv + g_read * dh, p.dkv,
-                          Q[x] + (((size_t)lam * p.H + h0) * T + i0) * dh, dh, r.S, T, x + y > 0, 1 << (8 * (x + y)));
+          for (int y = 0; y < 2; y++) {
+            const i8 *Qx = Q[x] + (((size_t)lam * p.H + h0) * T + i0) * dh;
+            blas::gemm_tn(lent.handle, T, rows, dh, K[y] + (size_t)lam * T * p.dkv + g_read * dh, p.dkv, Qx, dh,
+                          r.S + PR, NK, x + y > 0, 1 << (8 * (x + y)));
+            if (prefix) {
+              const i8 *KP = (y ? rg.K1 : rg.K0) + (size_t)lam * PR * p.dkv + g_read * dh;
+              blas::gemm_tn(lent.handle, PR, rows, dh, KP, p.dkv, Qx, dh, r.S, NK, x + y > 0, 1 << (8 * (x + y)));
+            }
+          }
+        if (p.lP && !prefix) CK(cudaMemset2DAsync(r.S, (size_t)NK * 4, 0, (size_t)PR * 4, rows, st));
         lie::in_memory<int>(first_layer + lam, lie::ATTENTION, lie::SCORE, st, [&](long long head, long long i, long long j) -> int * {
           const long long w = row_of(head, i);
-          return w < 0 || j < 0 || j >= T ? nullptr : r.S + w * T + j;
+          return w < 0 || j < 0 || j >= T ? nullptr : r.S + w * NK + PR + j;
         });
         k_row_max<<<warps, 256, 0, st>>>(p, c, r.S, mo, io);
         if (keys)
           k_records<true>
-              <<<warps, 256, 0, st>>>(p, c, shl, Tt, r.S, mo, Zo, r.E0, r.E1, as, kM, kD, oRM, oFM, oRD, oFD);
+              <<<warps, 256, 0, st>>>(p, c, shl, Tt, r.S, mo, Zo, r.E0, r.E1, as, kM, kD, oRM, oFM, oRD, oFD, rg);
         else
           k_records<false>
-              <<<warps, 256, 0, st>>>(p, c, shl, Tt, r.S, mo, Zo, r.E0, r.E1, as, kM, kD, oRM, oFM, oRD, oFD);
+              <<<warps, 256, 0, st>>>(p, c, shl, Tt, r.S, mo, Zo, r.E0, r.E1, as, kM, kD, oRM, oFM, oRD, oFD, rg);
         CK(cudaGetLastError());
         // C[z] = sum over j and x + y = z of (byte x of e) (byte y of v); acc can exceed 32 bits.
+        // With region R the prefix's values (below p0; the weights from p0 on are 0) come first.
         for (int x = 0; x < 2; x++)
-          for (int y = 0; y < 2; y++)
-            blas::gemm_tn(lent.handle, dh, rows, T, vt + (((size_t)y * p.Lam + lam) * p.dkv + g_read * dh) * T, T, E[x], T,
-                          C[x + y], dh, x == 1 && y == 0);
+          for (int y = 0; y < 2; y++) {
+            if (prefix)
+              blas::gemm_tn(lent.handle, dh, rows, PR, rg.vt + (((size_t)y * p.Lam + lam) * p.dkv + g_read * dh) * PR,
+                            PR, E[x], NK, C[x + y], dh, x == 1 && y == 0);
+            blas::gemm_tn(lent.handle, dh, rows, T, vt + (((size_t)y * p.Lam + lam) * p.dkv + g_read * dh) * T, T,
+                          E[x] + PR, NK, C[x + y], dh, prefix || (x == 1 && y == 0));
+          }
         // Test hook, empty in this repository: it is given C0, whose weight in acc is 1.
         lie::in_memory<int>(first_layer + lam, lie::ATTENTION, lie::ACCUMULATOR, st, [&](long long head, long long i, long long channel) -> int * {
           const long long w = row_of(head, i);

@@ -77,6 +77,11 @@ static inline u64 headFeat(const TenAt &X, u64 hd, u64 dh) {
 // assumes. `lines`: the `callA` lines of docs/format/11-3-attention-segment.md, "The lookup calls".
 struct ACfg {
   int lt = 0, lB = 0, lgk = 0, ldh = 0, ll = 0, S = 0, rx = 0, kFD = 0, lmS = 0, la = 0, lmb = 0, nmin = 0;
+  // Sessions (docs/chunked-sessions-design.md, 3.3.1): the prefix region R covers 2^lP key
+  // positions before the chunk's; 0: no region R. p0: the chunk's first position, a multiple of T
+  // below 2^lP + 1; set for each proof.
+  int lP = 0;
+  u64 p0 = 0;
   u64 H = 0;
   vector<u32> sh; // one shift per layer; a softmax weight is Tt[(maximum - score) >> sh] or 0
   u64 wcH = 0, wcO = 0, wcQ = 0;
@@ -89,7 +94,7 @@ struct ACfg {
   };
   vector<Line> lines;
 };
-enum { sRM, sRD, sFM, sFD, sWL, sWH, sIX };
+enum { sRM, sRD, sFM, sFD, sWL, sWH, sIX, sRR, sFR };
 struct APiece {
   int seg = 0;
   u64 lam = 0, a = 0;
@@ -130,6 +135,18 @@ static Ex idOf(const Ex *z, int n) {
 // "Jolt: SNARKs for Virtual Machines via Lookups", Cryptology ePrint Archive 2023/1217, section 4.2.2, equations (5)
 // to (7). There the strict comparison, as a sum over the bit positions; here the non-strict one, by a recurrence from
 // the lowest bit.
+// sum over the n-bit x >= c of eq(z, x): 1 less the sum over x < c, which is taken bit by bit from
+// the top (a prefix of x equal to c's, then a 0 where c has a 1). c < 2^n, or the sum is 0.
+static Ex GEof(const Ex *z, int n, u64 c) {
+  if (n < 64 && c >> n) return eZ();
+  Ex lt = eZ(), pre = eO();
+  for (int v = 0; v < n; v++) {
+    const bool bit = (c >> (n - 1 - v)) & 1;
+    if (bit) lt = lt + pre * (eO() - z[v]);
+    pre = pre * (bit ? z[v] : eO() - z[v]);
+  }
+  return eO() - lt;
+}
 static Ex LEof(const Ex *x, const Ex *y, int n) {
   Ex le = eO();
   for (int v = n - 1; v >= 0; v--) le = (eO() - x[v]) * y[v] + (x[v] * y[v] + (eO() - x[v]) * (eO() - y[v])) * le;
@@ -141,6 +158,10 @@ struct AFork {
   ACfg cf;
   u64 T = 0, B = 0, nT = 0, hP = 0, G = 0, HA = 0, dh = 0, dq = 0, dkv = 0, Lam = 0, u0 = 0;
   int lnT = 0, nM = 0, nD = 0, ls = 0; // ls = cf.la - cf.lt: a block is 2^ls adjacent features
+  // Region R (cf.lP > 0): PR = 2^lP prefix keys in nTP = 2^lnTP tile columns; a piece of RR or FR
+  // has 2^nR keys. lI: the bits of an absolute position (lt without region R). NK: keys of a row.
+  int lnTP = 0, nR = 0, lI = 0;
+  u64 PR = 0, nTP = 0, NK = 0;
   vector<u64> Tt;
   vector<ACall> calls;
   // kbA, the number of columns of matrix bA (multiplicities' bits), depends on the calls' lookup
@@ -169,6 +190,9 @@ struct AFork {
     case sRD:
     case sFD:
       return nD;
+    case sRR:
+    case sFR:
+      return nR;
     case sWL:
       return 1 + cf.lgk + cf.lt + cf.ldh;
     case sWH:
@@ -198,8 +222,19 @@ struct AFork {
     if (cf.sh.size() != Lam) refuse("af-shape-sh");
     ls = cf.la - lt;
     if (ls < 0 || ls > cf.ldh || cf.la > 16) refuse("af-shape-la");
-    // Z, a row's sum of softmax weights, is at most T 2^S; remainders mod 2 Z must fit three bytes.
-    if (cf.S < 1 || cf.S > 14 || cf.rx < 1 || cf.rx > 12 || lt + cf.S + 1 > 24) refuse("af-policy-softmax");
+    if (cf.lP) {
+      // Region R: whole tile columns, at most 2^16 positions in all (the key of IX).
+      if (cf.lP < lt || cf.lP > 15) refuse("af-shape-prefix");
+      lnTP = cf.lP - cf.lB;
+      PR = 1ull << cf.lP;
+      nTP = 1ull << lnTP;
+      lI = (int)clog2(PR + T);
+      if (lI > 16 || cf.p0 % T || cf.p0 > PR) refuse("af-shape-prefix");
+    } else
+      lI = lt;
+    NK = PR + T;
+    // Z, a row's sum of softmax weights, is at most NK 2^S; remainders mod 2 Z must fit three bytes.
+    if (cf.S < 1 || cf.S > 14 || cf.rx < 1 || cf.rx > 12 || lI + cf.S + 1 > 24) refuse("af-policy-softmax");
     Tt.clear();
     // Rounding is to nearest, ties to even: nearbyint under the default rounding mode.
     for (u64 u = 0;; u++) {
@@ -214,6 +249,7 @@ struct AFork {
     Smax = dh * CLAMP * CLAMP;
     nM = cf.lgk + 2 * lt - 1;
     nD = cf.lgk + lt + cf.lB;
+    nR = cf.lP ? cf.lgk + lt + cf.lP : 0;
     if (cf.lmS > nD || cf.lmS < 1) refuse("af-shape-lmS");
     const u128 P2 = (u128)1 << 60, p = ((u128)1 << 61) - 1, Ty = cf.Ty, Ty2 = Ty * 257, Ty4 = Ty * 16843009ull;
     vector<u32> shs(cf.sh);
@@ -237,12 +273,12 @@ struct AFork {
     if (!((((u128)1 << 40) * Ty + ((u128)1 << 20) * (Ty + 128) + Ty + 128 + ((u128)1 << 41) < p) &&
           Ty + 128 + 256 < ((u128)1 << 20)))
       refuse("af-no-wrap-N2");
-    const u128 TS = (u128)T << cf.S;
+    const u128 TS = (u128)NK << cf.S;
     if (!(TS + Ty4 < P2)) refuse("af-no-wrap-N5");
     // N6: 2 TS CLAMP is for v, a clamp's output; 2 TS Ty2 for o, a rounded mean of values of v
     // (no clamp); 2 TS + 1 for WL's second key, which is 2 Z - 1 less the first key's remainder.
     if (!(2 * TS * CLAMP + TS + 2 * TS * Ty2 + 2 * TS + 1 + 65536 * (Ty + 128) + 65536 < P2)) refuse("af-no-wrap-N6");
-    if (!(((u128)1 << (16 - lt)) * 2 * T < P2)) refuse("af-no-wrap-N9");
+    if (!(((u128)1 << (16 - lI)) * 2 * NK < P2)) refuse("af-no-wrap-N9");
     // The expanded list. If sh has several values, a KR or KFD call's name ends in its sh.
     calls.clear();
     auto mk = [&](const string &n, const string &kind, u32 sh, const vector<int> &segs) {
@@ -264,16 +300,18 @@ struct AFork {
       if (l.segs.empty()) refuse("af-policy-call-list");
     // The rule for a valid list: docs/format/11-3-attention-segment.md, "The lookup calls".
     {
-      int seen[7] = {0};
+      // RR and FR are in the list exactly when the file has region R (line lP).
+      int seen[9] = {0};
       for (auto &l : ln)
         for (int s : l.segs) {
-          if (s < 0 || s > 6) refuse("af-policy-call-list");
-          const bool ok = (l.kind == "KR" && (s == sRM || s == sRD)) || (l.kind == "KFD" && (s == sFM || s == sFD)) ||
+          if (s < 0 || s > 8) refuse("af-policy-call-list");
+          const bool ok = (l.kind == "KR" && (s == sRM || s == sRD || s == sRR)) ||
+                          (l.kind == "KFD" && (s == sFM || s == sFD || s == sFR)) ||
                           (l.kind == "R16" && (s == sWL || s == sIX)) || (l.kind == "WH" && s == sWH);
           if (!ok || seen[s]++) refuse("af-policy-call-list");
         }
-      for (int s = 0; s < 7; s++)
-        if (!seen[s]) refuse("af-policy-call-list");
+      for (int s = 0; s < 9; s++)
+        if (!seen[s] != (s >= 7 && !cf.lP)) refuse("af-policy-call-list");
     }
     for (auto &l : ln) {
       if (l.kind[0] == 'K')
@@ -338,13 +376,13 @@ struct AFork {
     }
     // kAs, the columns of matrix `as`: docs/format/11-3-attention-segment.md, "The arrays".
     {
-      const u64 cells = 5 * Lam * HA * ((1ull << nM) + (1ull << nD)), unit = cf.NAs << cf.lmS;
+      const u64 cells = 5 * Lam * HA * ((1ull << nM) + (1ull << nD) + (cf.lP ? 1ull << nR : 0)), unit = cf.NAs << cf.lmS;
       kAs = (cells + unit - 1) / unit * cf.NAs;
     }
     oMr = 0;
     oZr = 4 * Lam * cf.H;
     oIb = 8 * Lam * cf.H;
-    featH = oIb + Lam * lt * cf.H;
+    featH = oIb + Lam * (u64)lI * cf.H;
     oRh = 0;
     oRhp = Lam * dq;
     featO = 2 * Lam * dq; // ao has rh, rhp: third byte less 128 of remainder rem and 2 Z - 1 - rem
@@ -364,12 +402,24 @@ struct AFork {
   void bindTau() {
     for (auto &c : calls) c.c.tau = c.tau.empty() ? nullptr : &c.tau;
   }
+  // The cell number of plane x, piece (lam, a), index 0, of region reg (0 M, 1 D, 2 R).
+  u64 regionBase(int reg, u64 x, u64 lam, u64 a) const {
+    const u64 b = ((x * Lam + lam) * HA + a);
+    if (reg == 0) return b << nM;
+    if (reg == 1) return (5 * Lam * HA << nM) + (b << nD);
+    return (5 * Lam * HA << nM) + (5 * Lam * HA << nD) + (b << nR);
+  }
   size_t tableWords() const {
-    size_t nKF = 0;
+    size_t nKF = 0, nFR = 0;
     for (auto &c : calls)
-      if (c.kind == "KFD") nKF += c.segs.size();
-    // The tables' size in words. Its terms, in order: `as`, ah, ao, qa, bA.
-    return WPE * (3 * kAs + (nKF + 6) * fillH + (fillO * T >> cf.la) + (2 * nKF + 5) * (fillQ * T >> cf.la) + 3 * kbA);
+      if (c.kind == "KFD") {
+        nKF += c.segs.size();
+        nFR += std::count(c.segs.begin(), c.segs.end(), (int)sFR);
+      }
+    // The tables' size in words. Its terms, in order: `as`, ah, ao, qa, bA. A unit of FR has no
+    // table on qa for its keys (they are the prefix's), and region R has a fourth table on `as`.
+    const size_t nAS = cf.lP ? 4 : 3, nQA = 2 * nKF + 5 - nFR;
+    return WPE * (nAS * kAs + (nKF + 6) * fillH + (fillO * T >> cf.la) + nQA * (fillQ * T >> cf.la) + 3 * kbA);
   }
   // The score tile (I, J), J < I, in slot sg of slot row P. Not tested: P < hP and sg < nT - 1.
   void cover(u64 P, u64 sg, u64 &I, u64 &J) const {

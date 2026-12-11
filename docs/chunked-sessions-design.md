@@ -124,6 +124,45 @@ earlier chunks' keys and values instead of a fixed window.
 - Rotary and softmax tables stay public functions of the position, now up to the session's
   length instead of T.
 
+### 3.3.1 The attention segment of a chunk (protocol, milestone 5c)
+
+Numbers. `lP` (new parameter line): the prefix region covers PR = 2^lP key positions, PR >= T,
+and a session has at most PR / T + 1 chunks (slots <= PR / T + 1). lI = clog2(PR + T): the bits of
+an absolute position. Chunk k proves positions p0 .. p0 + T - 1, p0 = k T; p0 is public (it is
+k, which `bind_chunk` binds). With lP = 0 (no line) nothing below applies and the segment is the
+one of 11.3.
+
+- **Region R.** Pairs (i, j), i < T a position of the chunk, j < PR a prefix position, in tiles
+  (I, J), I < nT, J < nTP = PR / Bt. Index n = (((hk nT + I) nTP + J) Bt + il) Bt + jl, nR =
+  lgk + lt + lP bits. Cell number of plane x: 5 NP (2^nM + 2^nD) + ((x Lam + lam) HA + a) 2^nR + n.
+  Df = Mx(i) - sc(i, j) for j < p0; Df = Mx(i) - sc(i, j) + Om_sh for j >= p0, where kx is 0.
+- **Calls.** Segment `RR` in a line of kind `KR` and `FR` in a line of kind `KFD`, nb = nR. The
+  call list becomes `KR RM RD RR|KFD FM FD FR|R16 WL IX|WH WH|`.
+- **The session's arrays of keys and values.** kx and v at absolute positions 0 .. 2^lI - 1:
+  positions t T .. t T + T - 1 from KV table t for t < k, from qa for t = k, 0 above. KV table
+  t's matrix: rows (kind, layer l, hk), kind 0 for kx and 1 for v, 2 L G rows; columns (pos, ch),
+  lt + ldh bits; entries are the values (limbs combined).
+- **Sumchecks.** K_u for `FR`: cube (hk, I, J, ch), W = wp eqp(zg, rg) eqp(zI, rI) eqp(zJ, rJ),
+  A = q from qa (tQ_u = lng(rc, tok(EQ(rI), zi))), B = kx of the prefix at (rJ, zj):
+  B_end - sum over t < k of eq(rJ[0 .. lP - lt), t) [KX_(u,lam,t)] = 0. VR: cube (hk, I, J, jl),
+  W = wpW_b eqp(zgW, rgR) eqp(zihi, rIR), A = ew of region R (planes 3, 4 at ptR), B = gam + v of
+  the prefix: B_end - gam - sum over t < k of eq(rJR[0 .. lP - lt), t) [VV_(lam,t)] = 0. Claim 6
+  becomes CL0 + CL1 + CL2 = ACC + gam ZC.
+- **Maximum and index.** ib(i) is an absolute position, lI bits (`ibit` has lI H features per
+  layer). IX key: 2^(16 - lI) (p0 + i - ib(i)); lI <= 16. SD: lI rounds over j (degree 2), lgk
+  (degree lI + 2), lt (degree lI + 1). Its end values KC_lam at pj (lI coordinates) split:
+  [KC_lam] = sum over t < k of eq(pj_hi, t) [KCV_(lam,t)] + eq(pj_hi, k) XL(qKx at pj_lo), with
+  pj_hi the first lI - lt coordinates. HB: k < 16 bits, as before.
+- **Tie.** [TIE_(lam,x)] = OG(zgW; XL(qTie; kx or v; lam, hk; zcW)) with qTie = lng(zcW, EQ(ziW)) on
+  qa: chunk k's own kx and v at (ziW, zcW), claimed on KV table k.
+- **Merges.** For each table t <= k, one merge (as `wsForkMerge`) of the values that read it (KX,
+  VV, KCV for t < k; TIE for t = k) over its lt + ldh column bits; its end value is sent as
+  fv + beta c, c from table t's index-mask message: one pending row on table t per attention
+  segment. So every KV table gets NG pending rows from each chunk that reads it.
+- **Rotary.** Positions p0 + t: the table Co, Si covers 2^lI positions and `trope` hashes them all.
+- **Bounds.** Keys per query up to PR + T: the softmax remainder and N5, N6, N9 use PR + T in
+  place of T; lI + S + 1 <= 24.
+
 ### 3.4 Streaming
 
 - `cp_prove` takes a session's chunks as they come (spool or `/dev/shm`), proves chunk j while the

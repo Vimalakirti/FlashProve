@@ -178,7 +178,7 @@ inline std::string parse(const std::string &bytes, Parameters &p) {
   for (size_t i = 1; i < fixed.size(); i++)
     if (!value_line(fixed[i], "policy-name-" + fixed[i])) return why;
   if (!optional_line("lidb") || (p.has("lidb") && !optional_line("nminH"))) return why;
-  for (const char *name : {"eg", "smax", "rcl", "gcl", "xl", "exr"})
+  for (const char *name : {"eg", "smax", "rcl", "gcl", "xl", "exr", "lP"})
     if (!optional_line(name)) return why;
   // Each of the four public tables' digests takes DW lines: TBLW = 4 DW (prover/common/setting.h).
   const bool tables = value_line("tsilu0", ""); // public tables' digests: all TBLW lines or none
@@ -320,6 +320,7 @@ inline std::string limit_missed(const Parameters &p) {
       {"gcl", 1, 1, "policy-gcl"},
       {"xl", 5, 5, "policy-xl"},
       {"exr", 1, 2, "policy-exr"},
+      {"lP", 1, 15, "policy-lP"},
       {"MF", 24, 47, "policy-norm-F"},
       {"KF", 17, 32, "policy-norm-F"},
       {"s", 0, 63, "policy-gap-words"},
@@ -528,9 +529,12 @@ inline std::string limit_missed(const Parameters &p) {
             "with theta = C, cap must be 0: a request that covers at most cap of its own tokens would have none of them barred, and cp_verify refuses it"},
            {misnamed == p.call.size(), "prover-only-call-names", std::to_string(first_call + misnamed),
             "a call line's kind must be R16, R8, FC, FS or FL, and its name must begin with its kind"},
-           {attention_lists == "KR RM RD|KFD FM FD|R16 WL IX|WH WH|", "prover-only-callA-lines",
-            std::to_string(first_callA),
-            "the callA lines must be these four, kind and segments: KR RM RD; KFD FM FD; R16 WL IX; WH WH"},
+           {attention_lists == (p.has("lP") ? "KR RM RD RR|KFD FM FD FR|R16 WL IX|WH WH|"
+                                            : "KR RM RD|KFD FM FD|R16 WL IX|WH WH|"),
+            "prover-only-callA-lines", std::to_string(first_callA),
+            p.has("lP") ? "with the line lP the callA lines must be these four, kind and segments: KR RM RD RR; KFD FM FD FR; "
+                          "R16 WL IX; WH WH"
+                        : "the callA lines must be these four, kind and segments: KR RM RD; KFD FM FD; R16 WL IX; WH WH"},
            {!p.callH.empty(), "prover-only-callH-lines", std::to_string(first_callH),
             "here a file must have at least one callH line"},
            {misnamed_H == p.callH.size(), "prover-only-callH-lines", std::to_string(first_callH + misnamed_H),

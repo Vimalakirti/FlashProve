@@ -204,7 +204,7 @@ static Verdict sc3(int nv, int nlow, int nb, bool integers, Fault fault, const s
 // b / HA, query head b % HA of each key-value head.
 static Verdict scd(int lt, int lgk, int HA, int Lam, Fault fault, const std::string &name) {
   Run M([&](blk::Plan &p) {
-    blk::plan_psc(p, "SCD", blk::attention_scd((unsigned)lt, (unsigned)lgk, (unsigned)(Lam * HA), (unsigned)Lam));
+    blk::plan_psc(p, "SCD", blk::attention_scd((unsigned)lt, (unsigned)lgk, (unsigned)(Lam * HA), (unsigned)Lam, (unsigned)lt));
   });
   const size_t Tn = (size_t)1 << lt, G = (size_t)1 << lgk, first = 5;
   const int NP = Lam * HA, rounds = 2 * lt + lgk;

@@ -295,7 +295,7 @@ static World scdWorld(int lt, int lgk, size_t Lam, size_t HA) {
   tables(w, on);
   w.plan = [=](blk::Plan &p) {
     blk::plan_scalars(p, "the start", "SCD", 1);
-    blk::plan_psc(p, "SCD", blk::attention_scd(lt, lgk, (unsigned)NP, (unsigned)Lam));
+    blk::plan_psc(p, "SCD", blk::attention_scd(lt, lgk, (unsigned)NP, (unsigned)Lam, lt));
   };
   vector<int> degrees;
   for (int j = 0; j < 2 * lt + lgk; j++) degrees.push_back(j < lt ? 2 : j < lt + lgk ? lt + 2 : lt + 1);  // AttentionSubProof::scdDegrees()

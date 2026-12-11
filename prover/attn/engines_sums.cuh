@@ -115,7 +115,7 @@ __global__ void k_send_chal(const T *tot, int n, Tr *tr, T *r) {
 template <bool UPD>
 __global__ void __launch_bounds__(NTH)
     k_scd_j(int lt, int lgk, int HA, size_t R, int kap, const int *__restrict__ ix, T *__restrict__ P,
-            const T *__restrict__ Kw, const T *rp, T *part) {
+            const T *__restrict__ Kw, const T *rp, T *part, int li) {
   T r1, r0;
   if (UPD) {
     r1 = *rp;
@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(NTH)
       p = F::mul(p, ((x >> (kap + 1)) & 1) ? r1 : r0);
       st16(P + q, p);
     }
-    const size_t hh = q >> lt;
+    const size_t hh = q >> li; // rows have li bits of i, Kw blocks 2^lt entries
     const int h = (int)(hh % HG), lam = (int)(hh / HG), g = h / HA;
     const T *K = Kw + ((((size_t)lam << lgk) + g) << lt) + (x & ((1 << kap) - 1));
     const T K0 = ld16(K), K1 = ld16(K + ((size_t)1 << kap)), K2 = F::sub(F::add(K1, K1), K0);

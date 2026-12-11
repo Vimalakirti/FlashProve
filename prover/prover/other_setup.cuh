@@ -52,6 +52,7 @@ inline int Prover::setup_attention_forks() {
         p.la = la;
         p.lmb = policy["lmbA"];
         p.nmin = nmin;
+        p.lP = (int)policy.value("lP"); // optional line, 0 if absent: docs/chunked-sessions-design.md, 3.3.1
         p.iota = policy["iotaA_0"]; // 32 + log2(keys per lookup tree), or `AFront::plan` exits
         Hd->A.P.sh = sh;
         Hd->A.P.form = 3;

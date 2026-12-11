@@ -33,16 +33,16 @@ inline PscSize attention_sc3(unsigned nv, unsigned pairs) {
   x.degree.assign(nv, 4), x.degree_Y = 2, x.values = 2 * pairs;
   return x;
 }
-// SCD: a sumcheck with rounds over the lt bits of the key token j (degree 2), the lgk bits of the
-// key-value head g (lt + 2), the lt bits of the query token i (lt + 1). `values`: KC_lam (layer
-// lam's keys), lam < Lam, and the lt index bits of each pair; the summand has degree lt + 1 in
-// them.
-inline PscSize attention_scd(unsigned lt, unsigned lgk, unsigned pairs, unsigned Lam) {
+// SCD: a sumcheck with rounds over the lj bits of the key position j (degree 2), the lgk bits of
+// the key-value head g (lj + 2), the li bits of the query token i (lj + 1). `values`: KC_lam
+// (layer lam's keys), lam < Lam, and the lj index bits of each pair; the summand has degree lj + 1
+// in them. Without region R, lj = li = lt.
+inline PscSize attention_scd(unsigned lj, unsigned lgk, unsigned pairs, unsigned Lam, unsigned li) {
   PscSize x;
-  x.degree.assign(lt, 3);
-  x.degree.insert(x.degree.end(), lgk, lt + 3);
-  x.degree.insert(x.degree.end(), lt, lt + 2);
-  x.degree_Y = lt + 1, x.values = Lam + pairs * lt;
+  x.degree.assign(lj, 3);
+  x.degree.insert(x.degree.end(), lgk, lj + 3);
+  x.degree.insert(x.degree.end(), li, lj + 2);
+  x.degree_Y = lj + 1, x.values = Lam + pairs * lj;
   return x;
 }
 
@@ -51,6 +51,10 @@ inline PscSize attention_scd(unsigned lt, unsigned lgk, unsigned pairs, unsigned
 // segment (enum ASeg, prover/attn/plan.cuh) is a named list of a lookup call's keys.
 struct AttentionRounds {
   unsigned lt = 0, lgk = 0;
+  // Sessions (docs/chunked-sessions-design.md, 3.3.1): lI, the bits of an absolute position (the
+  // index ib and the SCD's rounds, query rows padded to 2^lI); 0 means lt. value_r: the variables
+  // of the value product's third sumcheck, over region R; 0 without region R.
+  unsigned lI = 0, value_r = 0;
   unsigned pairs = 0, Lam = 0; // NP = Lam * HA, and Lam
   unsigned plane_messages = 0; // lookup segments RM, RD present in calls of kind KR; 3 scalars each
   // For each lookup segment FM, FD that is present, in the order of the calls: (variables, pieces).
@@ -114,18 +118,20 @@ inline void plan_attention_own(Plan &p, const std::string &where, const Attentio
     plan_scalars(p, "plane values and the scores' sum", where, 7);
     plan_psc(p, where + ", scores", attention_sc3(s.first, s.second));
   }
-  plan_scalars(p, "sums, index bits, remainders", where, 5 + (u64)x.lt + 2);
+  const unsigned lI = x.lI ? x.lI : x.lt;
+  plan_scalars(p, "sums, index bits, remainders", where, 5 + (u64)lI + 2);
   plan_psc(p, where + ", Z o", attention_sc3(x.e, x.pairs));
   plan_bat_sigma(p, where + ", numerator and denominator", 2);
-  plan_scalars(p, "the value product's two sums", where, 2);
+  plan_scalars(p, "the value product's two sums", where, x.value_r ? 3 : 2);
   plan_psc(p, where + ", value product, off the diagonal", attention_sc3(x.value_m, x.pairs));
   plan_psc(p, where + ", value product, diagonal", attention_sc3(x.value_d, x.pairs));
+  if (x.value_r) plan_psc(p, where + ", value product, prefix", attention_sc3(x.value_r, x.pairs));
   plan_zero(p, where + ", the maximum is attained; the index bits are bits", 2 * x.lgk + 2 * x.lt + 4);
   plan_scalars(p, "the maxima at the point", where, x.pairs);
   plan_bat_sigma(p, where + ", maxima", x.pairs);
   plan_psc(p, where + ", q k at the index", attention_sc3(x.attained, x.pairs));
   plan_bat_sigma(p, where + ", keys at the index", x.pairs);
-  plan_psc(p, where + ", the key at the index", attention_scd(x.lt, x.lgk, x.pairs, x.Lam));
+  plan_psc(p, where + ", the key at the index", attention_scd(lI, x.lgk, x.pairs, x.Lam, x.lt));
   plan_bat_sigma(p, where + ", index bits", x.pairs);
   plan_psc(p, where + ", index bits", attention_sc3(x.bits, x.pairs));
 }

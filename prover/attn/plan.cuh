@@ -29,8 +29,9 @@ static inline int nbk(size_t n, int t = 256, int cap = 1 << 18) {
   return (int)std::min<size_t>(std::max<size_t>(b, 1), cap);
 }
 // Lookup segments. RM, RD: r in region M or D (see AP). FM, FD: f. WL: the low 16 bits of remainder
-// rem or divisor - 1 - rem. WH: a higher byte of each. IX: (i - row i's argmax) 2^(16 - lt).
-enum ASeg { A_RM = 0, A_RD = 1, A_FM = 2, A_FD = 3, A_WL = 4, A_WH = 5, A_IX = 6 };
+// rem or divisor - 1 - rem. WH: a higher byte of each. IX: (p0 + i - row i's argmax) 2^(16 - lI).
+// RR, FR: r and f in region R, the prefix (docs/chunked-sessions-design.md, 3.3.1).
+enum ASeg { A_RM = 0, A_RD = 1, A_FM = 2, A_FD = 3, A_WL = 4, A_WH = 5, A_IX = 6, A_RR = 7, A_FR = 8 };
 // The request matrices in the approximate range check's order; qa is the layer sub-proof's.
 enum AMat { A_AS = 0, A_AH = 1, A_AO = 2, A_BA = 3, A_QA = 4 };
 // Kind of a call's table (tauOf()). A_TWH is for WH. Only makeCallList()'s list 1 uses A_KFM.
@@ -57,11 +58,19 @@ struct AP {
   // nothing else in prover/attn reads it.
   int iota;
   int nmin; // a call has at least 2^nmin keys
+  // Region R, for chunked sessions (docs/chunked-sessions-design.md, 3.3.1): the parameter file's
+  // optional line lP, 0 if absent; then region R covers PR = 2^lP prefix key positions. p0: the
+  // chunk's first position, a multiple of T, at most PR; 0 for a single request.
+  int lP = 0;
+  int p0 = 0;
   // Set by APlan::build(). nT: tiles per side. HA: query heads per key-value head. u0: Tt's size.
   int wd = 0; // bytes of a division remainder: 3 or 4
   int Sw = 0; // the value of the line S as the parameter file has it
   int T, B, nT, lnT, hP, G, HA, dh, Lam, u0, ls, dq, dkv;
   int nM, nD; // a piece of RM or FM has 2^nM keys, and a piece of RD or FD has 2^nD keys
+  // Set by build() if lP > 0: nTP = 2^lnTP tile columns of region R, a piece of RR or FR has 2^nR
+  // keys. lI: the bits of an absolute position (lt without region R); NK = PR + T keys per row.
+  int lnTP = 0, nTP = 0, nR = 0, lI = 0, PR = 0, NK = 0;
   I64 Smax;   // the largest |score|
 };
 // For shift sh. A gap >= C gets weight 0; adding Om where j > i makes it >= C if |score| <= Smax.
@@ -130,6 +139,9 @@ struct APlan {
     case A_RD:
     case A_FD:
       return p.nD;
+    case A_RR:
+    case A_FR:
+      return p.nR;
     case A_WL:
       return 1 + p.lgk + p.lt + p.ldh;
     case A_WH:
@@ -192,9 +204,24 @@ struct APlan {
     p.Smax = (I64)p.dh * 2047 * 2047;
     p.nM = p.lgk + 2 * p.lt - 1;
     p.nD = p.lgk + p.lt + p.lB;
+    if (p.lP) {
+      if (p.lP < p.lt || p.lP > 15 || p.p0 % p.T || p.p0 > (1 << p.lP)) {
+        printf("attention: af-shape-prefix: lP = %d must be from lt = %d to 15, p0 = %d a multiple of T at most 2^lP\n",
+               p.lP, p.lt, p.p0);
+        exit(2);
+      }
+      p.lnTP = p.lP - p.lB;
+      p.nTP = 1 << p.lnTP;
+      p.PR = 1 << p.lP;
+      p.nR = p.lgk + p.lt + p.lP;
+      p.lI = 0;
+      while ((1 << p.lI) < p.PR + p.T) p.lI++;
+    } else
+      p.lI = p.lt;
+    p.NK = p.PR + p.T;
     Tt = expTable(p.S, p.rx);
     p.u0 = (int)Tt.size();
-    if (p.H % p.G || p.nT < 4 || p.ls > p.ldh || p.ls < 0 || p.lt + p.S + 1 > 8 * p.wd || (int)sh.size() != p.Lam) {
+    if (p.H % p.G || p.nT < 4 || p.ls > p.ldh || p.ls < 0 || p.lI + p.S + 1 > 8 * p.wd || (int)sh.size() != p.Lam) {
       printf("attention: this shape is not supported. Required: G divides H, T / B >= 4, 0 <= la - lt <= ldh, lt + S < "
              "8 wd, and one shift for each of the Lam layers\n");
       exit(2);
@@ -256,9 +283,13 @@ private:
     auto perShift = [&](const char *name, int kind, std::vector<int> segs) {
       for (int s : shs) add(name + std::to_string(s), kind, s, segs);
     };
-    perShift("KR", A_KR, {A_RM, A_RD});
+    // With region R (form 3 only): KR {RM RD RR}, KFD {FM FD FR}.
+    const bool rR = p.lP && form == 3;
+    perShift("KR", A_KR, rR ? std::vector<int>{A_RM, A_RD, A_RR} : std::vector<int>{A_RM, A_RD});
     if (form != 3) perShift("KFM", A_KFM, {A_FM});
-    perShift("KFD", A_KFD, form == 3 ? std::vector<int>{A_FM, A_FD} : std::vector<int>{A_FD});
+    perShift("KFD", A_KFD,
+             form == 3 ? (rR ? std::vector<int>{A_FM, A_FD, A_FR} : std::vector<int>{A_FM, A_FD})
+                       : std::vector<int>{A_FD});
     add("R16", A_R16, 0, {A_WL, A_IX});
     add("WH", A_TWH, 0, {A_WH});
   }
