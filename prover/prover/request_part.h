@@ -28,8 +28,8 @@ struct RequestPart {
   // inputs on its own KV table and that test's first part; its place in that table's binding tree
   // (kv_path), made at the session's close.
   int chunk = -1;
-  blk::LinPublic kv_lin;
-  blk::LinFirst kv_first;
+  std::vector<blk::LinPublic> kv_lin; // one for each KV table that the chunk reads, 0 .. chunk
+  std::vector<blk::LinFirst> kv_first;
   std::vector<blk::u8> kv_path;
   // Zeroes the proof bytes; the slot's failure word (slot.h), not this call, withholds the proof
   // file. After finish_request()'s call, BatchOpening::put() and second() still run; second()
@@ -42,5 +42,5 @@ struct RequestPart {
     }
   }
   // Frees everything but the proof bytes, `lin`, `seal` and `place`.
-  void let_go() { context.reset(), channel.reset(), binder.reset(), lin_first = blk::LinFirst(), kv_first = blk::LinFirst(); }
+  void let_go() { context.reset(), channel.reset(), binder.reset(), lin_first = blk::LinFirst(), kv_first.clear(); }
 };

@@ -96,7 +96,8 @@ class RangeConditionFailed(Exception):
 
 
 class WindowFull(Exception):
-    """The call would take the sequence past the window of T tokens."""
+    """The call would take the sequence past the window of T tokens (with the line lP: past a
+    session's 2^lP + T positions)."""
 
 
 class _RangeChecks:
@@ -140,13 +141,17 @@ class Sequence:
     For each layer, position and key-value head the cache holds the key after the rotary step, the
     rounding shift and the clamp, and the value after the rounding shift and the clamp. Both are in
     -2,047 .. 2,047. Attention reads only these two of an earlier position.
+
+    With the line lP a sequence is a whole session (docs/chunked-sessions-design.md, 3.3.1): it can
+    hold 2^lP + T positions, and chunk k of the session is its positions k T .. k T + T - 1, which
+    attend to every earlier position as in one long window.
     """
 
     def __init__(self, p: Parameters, device: torch.device):
         self.length = 0  # tokens fed so far; the next token's position
         self.failure: RangeConditionFailed | None = None
-        self.keys = torch.zeros((p.L, p.T, p.dkv), dtype=torch.int16, device=device)
-        self.values = torch.zeros((p.L, p.T, p.dkv), dtype=torch.int16, device=device)
+        self.keys = torch.zeros((p.L, p.positions, p.dkv), dtype=torch.int16, device=device)
+        self.values = torch.zeros((p.L, p.positions, p.dkv), dtype=torch.int16, device=device)
 
     def cached(self, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
         """The keys and the values of one layer, each of shape (tokens fed so far, dkv)."""
@@ -258,7 +263,8 @@ class IntegerModel:
         Raises ValueError if token_ids or gap_for is not a one-dimensional, non-empty sequence of
         integers in 0 .. V - 1, if their lengths differ, if seq was freed, if a weight matrix has
         the wrong shape, or if a seed is given that is no 64-bit integer or s is above 40. Raises
-        WindowFull, before anything is computed, if the sequence would exceed T tokens. Raises
+        WindowFull, before anything is computed, if the sequence would exceed T tokens (with the
+        line lP: 2^lP + T). Raises
         RangeConditionFailed if a range condition fails at one of these n positions. The sequence is
         then unusable: every later call with valid arguments raises the same exception.
         """
@@ -278,9 +284,9 @@ class IntegerModel:
             raise ValueError("This sequence was freed. Start a new one with new_sequence().")
         if seq.failure is not None:
             raise seq.failure
-        if seq.length + n > p.T:
+        if seq.length + n > p.positions:
             raise WindowFull(
-                f"A window holds {p.T} tokens. The sequence has {seq.length}, and this call would "
+                f"A sequence holds {p.positions} tokens. It has {seq.length}, and this call would "
                 f"add {n}."
             )
         note = record if record is not None else _record_nothing
@@ -589,13 +595,13 @@ def _assert_arithmetic_is_exact(p: Parameters) -> None:
     """
     weight = -WEIGHT_MIN  # the largest magnitude of a weight
     normed_row_product = CLAMPED_MAX * weight * p.d
-    softmax_sum = (1 << p.expS) * CLAMPED_MAX * p.T
+    softmax_sum = (1 << p.expS) * CLAMPED_MAX * p.positions  # one entry per attended position
     down_projection = p.smax * (1 << 15) * weight * p.f
     rotary_sum = (2 << p.cs) * normed_row_product
     bounds = [
         ("a", "a normed row or the router-scaled row xr times a weight matrix", normed_row_product),
         ("b", "a query times a key", CLAMPED_MAX * CLAMPED_MAX * p.dh),
-        ("c", "T values, each times a softmax table entry of at most 2^S", softmax_sum),
+        ("c", "T values (2^lP + T in a session), each times a softmax table entry of at most 2^S", softmax_sum),
         ("d", "attention's output times Wo", CLAMPED_MAX * weight * p.dq),
         (
             "e",

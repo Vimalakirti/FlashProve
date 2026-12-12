@@ -84,9 +84,15 @@ inline blk::Shapes Prover::chain_shapes(const std::vector<std::string> &files, c
 // The KV matrix of a session's chunk (prover/prover/session_kv.cuh), for configure_session(), which
 // takes a plain function. Set by chain_make() before that call.
 static blk::KvMatrix session_kv_matrix;
+static unsigned session_most_chunks = 0;
+static std::function<void(unsigned)> session_planning_chunk; // switches the attention sub-proofs to chunk k's
 static blk::KvShapes session_kv_of(const std::vector<std::string> &, const blk::Parameters &) {
   blk::KvShapes k;
   k.m = session_kv_matrix;
+  k.most_chunks = session_most_chunks;
+  k.before_chunk = [](unsigned c) {
+    if (session_planning_chunk) session_planning_chunk(c);
+  };
   if (!k.m.rows) k.refused = "keys and values: no matrix";
   return k;
 }
@@ -165,7 +171,11 @@ inline int Prover::chain_make() {
       printf("policy: the line lP needs -session: the attention sub-proofs tie their keys and values to a session's KV tables\n");
       return 2;
     }
-    session_kv_matrix = blk::KvMatrix{(blk::u64)2 * NGr * Lam * Gk, (unsigned)(lt + ldh), (blk::u64)NGr, 0};
+    // Each attention sub-proof leaves one row on its chunk's table (its tie) and one on each earlier
+    // chunk's table (its merge of step 7b, milestone 5c-2).
+    session_kv_matrix = blk::KvMatrix{(blk::u64)2 * NGr * Lam * Gk, (unsigned)(lt + ldh), (blk::u64)NGr, (blk::u64)NGr};
+    session_most_chunks = (unsigned)AGv.size();
+    session_planning_chunk = [this](unsigned c) { session_use_chunk((int)c, true); };
     chain_shapes_from = this;
     session_frame = std::make_unique<blk::SessionConfigured>(blk::configure_session(configuration_files(), chain_shapes_of, session_kv_of));
     chain_shapes_from = nullptr;
@@ -182,11 +192,22 @@ inline int Prover::chain_make() {
     // Every chunk's first chain has the shape of chunk 0's (a chunk reads its own KV table only).
     chain.fixed.codes = session_frame->kv().codes;
     chain.fixed.shape.at_start = session_frame->chunk(0).shape.at_start;
-    for (int g = 0; g < NGr; g++)
-      AG[g].o->A.tieMaskEntry = [this](T *where) {
+    for (AForkHid *o : AO) {
+      o->A.tieMaskEntry = [this](T *where) { // the chunk's own table: its at_start message 1 + session_chunk
         chain.hold_the_attempt("kv_mask_entry()");
-        chain.request->kv_mask_entry(where);
+        chain.request->kv_mask_entry((size_t)session_chunk, where);
       };
+      o->A.pfMaskEntry = [this](int t, T *where) {
+        chain.hold_the_attempt("kv_mask_entry()");
+        chain.request->kv_mask_entry((size_t)t, where);
+      };
+    }
+    // The mask row must hold the last chunk's attention sub-proofs' slots, the most.
+    for (const AGr &a : AGv.back())
+      if (a.o->door.ns + chain.fixed.shape.answers > chain.fixed.codes.mask[chain.fixed.shape.mask_code].ell) {
+        printf("policy: plan-layout: a session's last chunk: an attention sub-proof's scalars outnumber the mask row's entries\n");
+        return 2;
+      }
   }
   size_t rows_F = 0, rows_E = 0, blocks = 0;
   for (const blk::ReqLink &l : chain.fixed.shape.link)
@@ -272,7 +293,7 @@ inline void Prover::chain_begin_request() {
     binder.reset(new blk::Binder(blk::LABEL_CHUNK_FIRST_CHAIN, session_frame->chunk(k).first));
     blk::ChunkPublic cx = blk::bind_chunk(*binder, *session_frame, k, opening_of_the_batch->table, opening_of_the_batch->entry, words, file_words, kv_names, nullptr);
     x = cx.r;
-    g_slot_entered->part.kv_lin = cx.kv.at(0);
+    g_slot_entered->part.kv_lin = cx.kv;
   } else {
     binder.reset(new blk::Binder(blk::LABEL_FIRST_CHAIN, frame->proof().chains.at(0).plan));
     x = blk::bind_request_parameters(*binder, *frame);

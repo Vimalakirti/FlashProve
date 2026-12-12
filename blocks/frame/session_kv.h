@@ -65,6 +65,10 @@ inline u64 kv_claims_on(const KvMatrix &m, unsigned t, unsigned k) { return t ==
 struct KvShapes {
   KvMatrix m;
   std::function<void(Plan &, unsigned chunk)> after_links;  // may be empty
+  // May be empty: called before chunk k's chains are planned, and with 0 once all are, for planners
+  // whose sub-proofs' rounds depend on the chunk (an attention sub-proof's reads of earlier tables).
+  std::function<void(unsigned chunk)> before_chunk;
+  unsigned most_chunks = 0;  // 0: `slots`; else at most this many chunks (a prefix of 2^lP positions holds 2^lP / T + 1)
   std::string refused;
 };
 using KvOf = KvShapes (*)(const std::vector<std::string> &files, const Parameters &par);
@@ -167,7 +171,9 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
   for (const ReqLink &l : base.link)
     for (const ReqMessage &m : l.messages) leaf_class = std::max(leaf_class, m.leaf_class + 1);
   for (const OracleNotice &n : base.at_start) leaf_class = std::max(leaf_class, n.leaf_class + 1);
-  for (unsigned k = 0; k < par.slots; k++) {
+  const unsigned most = kvs.most_chunks ? std::min<unsigned>(kvs.most_chunks, (unsigned)par.slots) : (unsigned)par.slots;
+  for (unsigned k = 0; k < most; k++) {
+    if (kvs.before_chunk) kvs.before_chunk(k);
     ChunkFixed f;
     f.chunk = k, f.shape = base;
     const unsigned t0 = kv_first_read(kv.m, k);
@@ -207,6 +213,7 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
       if (!(*pl)->holds()) return c.refused_ = "chunk " + std::to_string(k) + ": " + (*pl)->why_not(), c;
     c.chunks_.push_back(std::move(f));
   }
+  if (kvs.before_chunk) kvs.before_chunk(0);
   return c;
 }
 

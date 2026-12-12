@@ -44,6 +44,7 @@ inline int Prover::session_kv_table(Slot &s) {
   auto t = std::make_unique<KvTable>();
   t->M.rows = (blk::u64)2 * L * Gk, t->M.columns = (blk::u64)1 << (lt + ldh);
   t->M.a.assign(t->M.rows * t->M.columns, blk::F::zero());
+  t->kx.assign((size_t)L * NT * dkv, 0), t->v.assign((size_t)L * NT * dkv, 0);
   CK(cudaMemcpy(tokd, s.tokens.data(), ((size_t)NT + 2) * 4, cudaMemcpyHostToDevice));
   for (auto &K : FK) K.g.raise_flags_in(errf);
   std::vector<i16> hk((size_t)Lam * NT * dkv), hv((size_t)Lam * NT * dkv);
@@ -58,6 +59,7 @@ inline int Prover::session_kv_table(Slot &s) {
       weights->embed(tokd, NT, xl, K.g.xs(0), XBv[0]);
     else
       CK(cudaMemcpyAsync(K.g.xs(0), xin[g], (size_t)d * NT * sizeof(ResidualInt), cudaMemcpyDeviceToDevice));
+    session_prefix_load(g);
     K.g.forward(1);
     fork_memory.arena_idle();
     CK(cudaMemcpyAsync(xin[g + 1], K.g.xs(NW * Lam), (size_t)d * NT * sizeof(ResidualInt), cudaMemcpyDeviceToDevice));
@@ -73,6 +75,9 @@ inline int Prover::session_kv_table(Slot &s) {
       if (experts_done) experts_done(g);
       weights_done(g);
     }
+    // Kept for later chunks' prefix (session_prefix_load), layer g Lam + lam at [(g Lam + lam) T + t] dkv.
+    std::copy(hk.begin(), hk.end(), t->kx.begin() + (size_t)g * Lam * NT * dkv);
+    std::copy(hv.begin(), hv.end(), t->v.begin() + (size_t)g * Lam * NT * dkv);
     // X_x[lam][t][hk dh + ch] -> row (x L + g Lam + lam) Gk + hk, column t 2^ldh + ch.
     for (int x = 0; x < 2; x++) {
       const std::vector<i16> &X = x ? hv : hk;
@@ -142,23 +147,66 @@ inline blk::TensorRow session_tie_row(const blk::LinShape &S, const AFront::TieH
   return blk::member_pending_row(std::move(gs), std::move(psi), std::move(c), beta, el(h.fv) + beta * el(h.c));
 }
 
-// At the end of a chunk's first chain, behind the rows on the weight table: the ties' rows on the
-// chunk's KV table and the first part of LIN on it.
+// The pending row that attention sub-proof g's merge of step 7b leaves on an earlier chunk's table
+// (milestone 5c-2): Gamma[(x_n L + g Lam + lam) Gk + hk] summed over the points n of kind x_n:
+// rho[n Lam + lam] eps[n] eg[n G + hk], eps[n] = eq(col_n, rm). vf_segments.inc, prefixPendingH.
+inline blk::TensorRow session_prefix_row(const blk::LinShape &S, const AFront::PrefixHost &h, blk::MaskSlot &&c, int g, int L, int Lam, int Gk) {
+  auto el = [](const T &x) {
+    blk::E e;
+    for (int k = 0; k < EDEG; k++) e.c[k].v = coord(x, k);
+    return e;
+  };
+  const size_t np = h.x.size();
+  std::vector<std::vector<blk::E>> v(2, std::vector<blk::E>((size_t)Lam * Gk, blk::E::zero()));
+  for (size_t n = 0; n < np; n++)
+    for (int lam = 0; lam < Lam; lam++)
+      for (int hk = 0; hk < Gk; hk++) {
+        blk::E &o = v[(size_t)h.x[n]][(size_t)lam * Gk + hk];
+        o = o + el(h.rho.at(n * Lam + lam)) * el(h.eps.at(n)) * el(h.eg.at(n * Gk + hk));
+      }
+  std::vector<blk::Tensor> gs;
+  for (int x = 0; x < 2; x++) {
+    auto values = std::make_shared<std::vector<blk::E>>(std::move(v[(size_t)x]));
+    std::vector<blk::Tensor> part = blk::member_weights_on_rows(S, ((blk::u64)x * L + (blk::u64)g * Lam) * Gk, std::move(values));
+    gs.insert(gs.end(), part.begin(), part.end());
+  }
+  const size_t lk = h.rm.size();
+  std::vector<blk::E> psi(lk);
+  for (size_t i = 0; i < lk; i++) psi[i] = el(h.rm[lk - 1 - i]);
+  const blk::E beta = el(h.beta);
+  return blk::member_pending_row(std::move(gs), std::move(psi), std::move(c), beta, el(h.fv) + beta * el(h.c));
+}
+
+// At the end of a chunk's first chain, behind the rows on the weight table: on each KV table t <= k
+// that chunk k reads, its attention sub-proofs' rows (merges for t < k, ties for t = k) and the first
+// part of LIN on that table.
 inline void Prover::session_member_kv(Slot &s) {
   ChainRun &run = *chain.request;
   blk::ProverContext &P = run.context();
-  KvTable &t = *kv_tables.at((size_t)s.part.chunk);
-  const blk::LinShape &KS = run.channel().get(s.part.kv_lin.shape);
-  BLK_REQUIRE(run.kv_slots().size() == (size_t)NGr, "the chunk's end: not one KV mask entry for each attention sub-proof");
-  std::vector<blk::TensorRow> rows;
-  for (int g = 0; g < NGr; g++) {
-    AFront::TieHost &h = tie_hosts.at((size_t)g);
-    rows.push_back(session_tie_row(KS, h, std::move(run.kv_slots()[(size_t)g]), g, NGr * Lam, Lam, Gk));
-    h.wipe();
+  const int k = s.part.chunk;
+  BLK_REQUIRE(s.part.kv_lin.size() == (size_t)k + 1, "the chunk's end: not one LIN instance for each KV table it reads");
+  BLK_REQUIRE(run.kv_slots().size() == (size_t)k + 1, "the chunk's end: not one list of KV mask entries for each table it reads");
+  s.part.kv_first.clear();
+  for (int t = 0; t <= k; t++) {
+    const blk::LinShape &KS = run.channel().get(s.part.kv_lin[(size_t)t].shape);
+    std::vector<blk::MaskSlot> &slots = run.kv_slots()[(size_t)t];
+    BLK_REQUIRE(slots.size() == (size_t)NGr, "the chunk's end: not one KV mask entry per attention sub-proof on a table");
+    std::vector<blk::TensorRow> rows;
+    for (int g = 0; g < NGr; g++) {
+      if (t < k) {
+        AFront::PrefixHost &h = prefix_hosts.at((size_t)g).at((size_t)t);
+        rows.push_back(session_prefix_row(KS, h, std::move(slots[(size_t)g]), g, NGr * Lam, Lam, Gk));
+        h.wipe();
+      } else {
+        AFront::TieHost &h = tie_hosts.at((size_t)g);
+        rows.push_back(session_tie_row(KS, h, std::move(slots[(size_t)g]), g, NGr * Lam, Lam, Gk));
+        h.wipe();
+      }
+    }
+    blk::KvHeavyCpu heavy(KS, kv_tables.at((size_t)t)->M);
+    s.part.kv_first.push_back(blk::member_first_prove(P, s.part.kv_lin[(size_t)t], run.frame().at_start().at(1 + (size_t)t), std::move(rows), heavy));
   }
   run.kv_slots().clear();
-  blk::KvHeavyCpu heavy(KS, t.M);
-  s.part.kv_first = blk::member_first_prove(P, s.part.kv_lin, run.frame().at_start().at(1), std::move(rows), heavy);
 }
 
 // The batch's second chains as a session's chunks have them (blocks/frame/session_kv.h).
@@ -168,12 +216,16 @@ inline void Prover::session_binds(BatchBinds &binds, const blk::IndexName *table
   binds.second_label = blk::LABEL_CHUNK_SECOND_CHAIN;
   binds.second_plan = [sf](const RequestPart &r) -> const blk::Planned & { return sf->chunk((unsigned)r.chunk).second; };
   binds.second_of = [this, sf](blk::Binder &b, const RequestPart &r, const blk::Sealed &shared) {
-    blk::bind_chunk_second(b, *sf, r.seal, shared, {kv_tables.at((size_t)r.chunk)->seal});
+    std::vector<blk::Sealed> seals;
+    for (int t = 0; t <= r.chunk; t++) seals.push_back(kv_tables.at((size_t)t)->seal);
+    blk::bind_chunk_second(b, *sf, r.seal, shared, seals);
   };
   binds.second_more = [this](blk::ProverContext &P, RequestPart &r) {
-    KvTable &t = *kv_tables.at((size_t)r.chunk);
-    const blk::LinSecond x = blk::lin_second_prove(P, r.kv_lin, r.kv_first, *t.P, t.shared);
-    blk::lin_second_tests_prove(P, r.kv_lin, r.kv_first, x);
+    for (int t = 0; t <= r.chunk; t++) {
+      KvTable &q = *kv_tables.at((size_t)t);
+      const blk::LinSecond x = blk::lin_second_prove(P, r.kv_lin.at((size_t)t), r.kv_first.at((size_t)t), *q.P, q.shared);
+      blk::lin_second_tests_prove(P, r.kv_lin.at((size_t)t), r.kv_first.at((size_t)t), x);
+    }
   };
 }
 
@@ -184,14 +236,16 @@ inline int Prover::session_kv_close() {
   const double t0 = epoch();
   blk::Writer sfile;
   blk::write_head(sfile, blk::TAG_SESSION);
-  for (size_t k = 0; k < kv_tables.size(); k++) {
-    KvTable &t = *kv_tables[k];
-    Slot &s = batch.slot[k];
-    if (s.part.chunk != (int)k) {
+  const size_t J = kv_tables.size();
+  for (size_t k = 0; k < J; k++)
+    if (batch.slot[k].part.chunk != (int)k) {
       printf("internal error: slot %zu does not hold chunk %zu\n", k, k);
       exit(4);
     }
-    t.binding->put(k, s.part.seal.digest());
+  for (size_t k = 0; k < J; k++) {
+    KvTable &t = *kv_tables[k];
+    // Table k is read by chunks k .. J - 1, each at its own place.
+    for (size_t r = k; r < J; r++) t.binding->put(r, batch.slot[r].part.seal.digest());
     t.b = std::make_unique<blk::Binder>(blk::LABEL_KV_SHARED_CHAIN, sf.kv_shared());
     const blk::LinPublic x = blk::bind_kv_shared(*t.b, sf, t.name, t.binding->root());
     t.chn = std::make_unique<blk::ProverRounds>(*t.b, blk::Digest{}, sfile);
@@ -200,9 +254,12 @@ inline int Prover::session_kv_close() {
     blk::lin_shared_tests_prove(*t.P, x, t.shared);
     BLK_REQUIRE(t.chn->seal(blk::R_SEAL, t.seal), "a prover's channel does not refuse");
     t.chn->finish_inside_a_file();
+  }
+  // Chunk r's paths: in each table t <= r that it reads, in that order.
+  for (size_t r = 0; r < J; r++) {
     blk::Writer path;
-    t.binding->write_path(path, k);
-    s.part.kv_path = path.bytes();
+    for (size_t t = 0; t <= r; t++) kv_tables[t]->binding->write_path(path, r);
+    batch.slot[r].part.kv_path = path.bytes();
   }
   session_file = sfile.bytes();
   if (args.measure) (void)closed_front.say_closed("measure: session close: %zu KV shared chains in %.3f s, the session's file %zu bytes\n", kv_tables.size(), epoch() - t0, session_file.size());
@@ -214,8 +271,72 @@ inline void Prover::session_kv_end() {
   for (auto &t : kv_tables) {
     if (t->P) blk::lin_release(*t->P, t->shared);
     t->M.wipe();
+    if (!t->kx.empty()) explicit_bzero(t->kx.data(), t->kx.size() * 2);
+    if (!t->v.empty()) explicit_bzero(t->v.data(), t->v.size() * 2);
   }
+  session_chunk = 0;
   kv_tables.clear(), kv_names.clear();
   if (!session_file.empty()) explicit_bzero(session_file.data(), session_file.size());
   session_file.clear();
+}
+
+// Switches the attention sub-proofs to those of chunk k (p0 = k T): AG, and, unless only the chain
+// is planned (configure_session()'s before_chunk), the attention links' first moments and the chunk's
+// first message (one index-mask message per KV table it reads). session_prefix_load() sets RoPE.
+inline void Prover::session_use_chunk(int k, bool for_planning) {
+  if (k < 0 || (size_t)k >= AGv.size()) {
+    printf("internal error: a session's chunk %d has no attention sub-proofs\n", k);
+    exit(4);
+  }
+  session_chunk = k;
+  AG = AGv[(size_t)k];
+  if (for_planning) return;
+  for (int g = 0; g < NGr; g++) {
+    AForkHid &Hd = *AG[g].o;
+    chain_first_moment(chain.attention(g), "A" + std::to_string(g), (u32)(2 + NGr + g), Hd.HT, Hd.slot_pads(), Hd.door.ns);
+  }
+  chain.fixed.shape.at_start = session_frame->chunk((unsigned)k).shape.at_start;
+}
+
+// Group g's RoPE tables and prefix for the current chunk k: the keys and values of chunks 0 .. k - 1
+// at positions 0 .. p0 - 1 (p0 = k T), 0 above, as [lam][PR][dkv] on the GPU, with their limb planes;
+// the attention sub-proof and the forward pass's attention output then read them.
+inline void Prover::session_prefix_load(int g) {
+  const int k = session_chunk, PR = 1 << (int)policy.value("lP");
+  AForkHid &Hd = *AG[g].o;
+  Fork &K = FK[g];
+  // RoPE at the chunk's positions p0 .. p0 + T - 1. The tables lie in memory whose set-up contents
+  // ForkMemory writes again before a run (positions 0 .. T - 1): call this after those writes.
+  K.g.rope_tables((double)(policy["theta0_lo"] | ((u64)policy["theta0_hi"] << 32)), k * NT);
+  if (k == 0) {
+    Hd.A.kP = nullptr, Hd.A.vP = nullptr;
+    Hd.A.rgR.K0 = Hd.A.rgR.K1 = Hd.A.rgR.vt = nullptr;
+    K.g.attention = nullptr;
+    return;
+  }
+  if ((size_t)k > kv_tables.size() || k * NT > PR) {
+    printf("internal error: chunk %d reads %zu earlier KV tables\n", k, kv_tables.size());
+    exit(4);
+  }
+  const size_t n = (size_t)Lam * PR * dkv, row = (size_t)NT * dkv;
+  std::vector<i16> hk(n, 0), hv(n, 0);
+  for (int lam = 0; lam < Lam; lam++)
+    for (int t = 0; t < k; t++) {
+      const KvTable &q = *kv_tables[(size_t)t];
+      const size_t from = (size_t)(g * Lam + lam) * row, to = ((size_t)lam * PR + (size_t)t * NT) * dkv;
+      std::copy(q.kx.begin() + from, q.kx.begin() + from + row, hk.begin() + to);
+      std::copy(q.v.begin() + from, q.v.begin() + from + row, hv.begin() + to);
+    }
+  CK(cudaMemcpy(pfK, hk.data(), n * 2, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(pfV, hv.data(), n * 2, cudaMemcpyHostToDevice));
+  explicit_bzero(hk.data(), n * 2), explicit_bzero(hv.data(), n * 2);
+  k_prefix_planes<<<nbk(n), 256>>>(Lam, PR, dkv, pfK, pfV, pfK0, pfK1, pfVt);
+  CK(cudaGetLastError());
+  Hd.A.kP = pfK, Hd.A.vP = pfV;
+  Hd.A.rgR.K0 = pfK0, Hd.A.rgR.K1 = pfK1, Hd.A.rgR.vt = pfVt;
+  const int p0 = k * NT;
+  K.g.attention = [this, g, PR, p0](int l, const int16_t *q, const int16_t *kk, const int16_t *v, int sh, int16_t *o, cudaStream_t st) {
+    const size_t lam = (size_t)(l - g * Lam);
+    attF.run_prefix(q, kk, v, sh, o, st, pfK + lam * PR * dkv, pfV + lam * PR * dkv, p0);
+  };
 }

@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+#include <set>
 
 // Terms: docs/glossary.md.
 
@@ -37,8 +38,12 @@ inline int Prover::plan_stream_ids() {
   // An object in AO can serve several attention sub-proofs (`gids`). AForkHid::begin_fork()
   // (prover/attn/fork.cuh) sets its trees' numbers for each; base_of(), the offsets and the shift
   // of `tail` (ZZ, BZ) repeat its rule, so a change made only in begin_fork() is not seen.
+  // Under -session with a line lP, AO holds one object per group for each chunk (AGv): a chunk's
+  // proof uses one of them, with the same numbers in every chunk, so each gid is counted once.
+  std::set<u32> seen;
   for (auto *Hd : AO)
     for (u32 gid : Hd->gids) {
+      if (!seen.insert(gid).second) continue;
       const u32 b = base_of(gid);
       Ids ids = {{"S", b}, {"U3", b + 12}}, tail;
       Hd->HT.stream_ids(tail);

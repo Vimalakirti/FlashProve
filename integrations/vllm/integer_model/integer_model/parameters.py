@@ -60,7 +60,7 @@ _LINE_ORDER = (
     "wb_v wb_o wb_g wb_u wb_gs wb_us wb_gr wb_ur wb_dn wb_dnr wb_r iota_0 iota_1 iota_2 iota_3 "
     "iota_4 iota_5 iota_6 iota_7 seed_lo seed_hi lB S rx kFM kFD lmS NAs lmh lmo lmbA iotaA_0 MF "
     "KF epsF_lo epsF_hi toksrc lmhf NHf lmhd lmhr lmbH wb_emb wb_head iotaH_0 iotaH_1 iotaH_2 "
-    "iotaH_3 iotaH_4 iotaH_5 C theta cap s sh sT F lidb? eg? smax? rcl? gcl? xl? "
+    "iotaH_3 iotaH_4 iotaH_5 C theta cap s sh sT F lidb? eg? smax? rcl? gcl? xl? exr? lP? "
 ).split()
 _LINE_ORDER += [f"{name}{i}" for name in _TABLE_DIGEST_LINES for i in range(8)]
 # Lines that allow one value only. An optional line must not give its default value. wb_emb is a
@@ -74,7 +74,10 @@ _ONLY_VALUE = {
 }  # fmt: skip
 # An optional line that only concerns the proof: the smallest and largest allowed value. Its default
 # is one below the smallest value.
-_RANGE_IF_PRESENT = {"lidb": (23, 30)}
+# exr (the routed experts' layout in the weight table) concerns only the proof. lP lets a session
+# (docs/chunked-sessions-design.md, 3.3.1) hold 2^lP positions before its last chunk: it sets how many
+# positions a sequence has and the rotary tables cover (Parameters.positions, rotary_positions).
+_RANGE_IF_PRESENT = {"lidb": (23, 30), "exr": (1, 2), "lP": (1, 15)}
 _MOST_CALL_LINES = {"call": 8, "callH": 6}
 _NO_EXPERTS = (
     "NE is 0, a model without routed experts. A parameter file for such a model cannot carry the "
@@ -158,6 +161,20 @@ class Parameters:
     # A logit is in units of 2^-s. The model reads s only for the noise of a seeded request
     # (noise.py); integrations/vllm/integer_model/examples/fit_limits.py prints it.
     s: int
+    # The line lP, 0 if absent: a session of chunks of T positions, chunk k at positions k T ..
+    # k T + T - 1, whose last chunk starts at 2^lP (docs/chunked-sessions-design.md, 3.3.1).
+    lP: int = 0
+
+    @property
+    def positions(self) -> int:
+        """How many positions a sequence can hold: T, or with lP a whole session, 2^lP + T."""
+        return self.T + (1 << self.lP if self.lP else 0)
+
+    @property
+    def rotary_positions(self) -> int:
+        """How many positions the rotary tables (and the digest trope) cover: T, or with lP the
+        power of two 2^lI, lI = clog2(2^lP + T)."""
+        return self.T if not self.lP else 1 << (self.positions - 1).bit_length()
 
     @property
     def dq(self) -> int:
@@ -257,6 +274,7 @@ class Parameters:
                     name: [line(f"{name}{i}") for i in range(8)] for name in _TABLE_DIGEST_LINES
                 },
                 s=line("s"),
+                lP=line("lP", 0),
             )
         except ParameterError as error:
             raise ParameterError(
@@ -281,6 +299,7 @@ class Parameters:
             return low <= value <= high and value & (value - 1) == 0
 
         require(power_of_two(self.T, 1 << 4, 1 << 10), "lt must be in 4 .. 10")
+        require(self.lP == 0 or 1 << self.lP >= self.T, "lP must be at least lt: a session's prefix holds whole chunks")
         require(self.L >= 1, "L must be at least 1")
         require(power_of_two(self.dh, 2, 128), "dh must be a power of two from 2 to 128")
         require(

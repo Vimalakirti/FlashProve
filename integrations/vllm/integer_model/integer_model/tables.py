@@ -243,8 +243,8 @@ def table_digest(words: list[int]) -> list[int]:
 class Tables:
     """The public tables as int64 tensors on the model's device."""
 
-    cos: torch.Tensor  # C(t, i), shape (T, dh / 2)
-    sin: torch.Tensor  # S(t, i), shape (T, dh / 2)
+    cos: torch.Tensor  # C(t, i), shape (p.rotary_positions, dh / 2): T, or more with the line lP
+    sin: torch.Tensor  # S(t, i), the same shape
     # EX[0 .. u0 - 1], then one more entry, 0, which is used for every key from u0 on.
     softmax: torch.Tensor
     silu: torch.Tensor  # Ts; key c is at index c + 32,768
@@ -258,7 +258,7 @@ def make_tables(p: Parameters, device: torch.device) -> Tables:
     docs/model.md, "4 Public tables", lists which words are hashed. Tables.sigmoid contains Sig only
     for the keys -16,384 .. 16,383, the only keys at which the model reads it (the same section).
     """
-    cos, sin = rotary_tables(p.T, p.dh, p.cs, p.theta0)
+    cos, sin = rotary_tables(p.rotary_positions, p.dh, p.cs, p.theta0)
     softmax = softmax_table(p.expS, p.rx)
     silu = silu_table(p.eg, p.smax)
     sigmoid = sigmoid_table()
@@ -292,8 +292,8 @@ def make_tables(p: Parameters, device: torch.device) -> Tables:
         return torch.tensor(entries, dtype=torch.int64, device=device)
 
     return Tables(
-        cos=tensor(cos).view(p.T, p.dh // 2),
-        sin=tensor(sin).view(p.T, p.dh // 2),
+        cos=tensor(cos).view(p.rotary_positions, p.dh // 2),
+        sin=tensor(sin).view(p.rotary_positions, p.dh // 2),
         softmax=tensor(softmax + [0]),
         silu=tensor(silu),
         sigmoid=tensor(router_sigmoid),

@@ -158,6 +158,34 @@ struct AttentionSubProof {
   // chunk's KV table: its point pt = (ziW | zcW), zgW, the coefficients rho, the merge's output.
   vector<Ex> tiePt, tieZg, tieRho;
   WsMerged tieM;
+  /* Sessions, milestone 5c-2: chunk k (p0 = k T) reads keys and values of the earlier chunks' KV
+     tables t < k. Step 7b sends, per table t, the values PV_(n, lam, t) at the points n: one per FR
+     segment (keys at its score point), the value product over region R (values), the key at the
+     index (keys); then merges them onto table t. pfX[n]: 0 keys, 1 values; pfCol[n]: the column
+     point (position's low lt bits, then the channel's ldh), pfHk[n]: the key-value head's point. */
+  struct PrefixMerge {
+    vector<Ex> rho;
+    WsMerged m;
+  };
+  vector<PrefixMerge> pf;
+  vector<int> pfX;
+  vector<vector<Ex>> pfCol, pfHk;
+  size_t nMsgBase = 0, nLinBase = 0, rowsBase = 0;
+  size_t prefixValues() const { return (size_t)A.Lam * (nFRp + 2); }
+  // The counts that depend on the chunk: plan() calls it with A.cf.p0; a session's planner and
+  // check call it again for each chunk (cp_verify.cpp, chunkPlanH).
+  void setChunk(u64 p0) {
+    if (p0 && !A.cf.lP) refuse("af-shape-prefix");
+    if (p0 % A.T || p0 > ((u64)1 << A.cf.lP)) refuse("af-shape-prefix");
+    A.cf.p0 = p0;
+    const size_t kP = (size_t)(p0 / A.T), vals = prefixValues();
+    nMsg = nMsgBase + kP * (vals + wsForkSlots((int)(A.cf.lt + A.cf.ldh)));
+    nLin = nLinBase + kP;
+    own.rows = (u64)(rowsBase + kP);
+    own.prefix_tables = (unsigned)kP, own.prefix_values = kP ? (unsigned)vals : 0;
+    if (nMsg >= (1ull << 30)) refuse("hid-a-slots");
+    ns = (u32)nMsg;
+  }
   // The last run's timings. Nothing in verifier/src reads them.
   vector<std::pair<string, double>> times;
   bool holds(const ACall &c, int seg) const { return std::find(c.segs.begin(), c.segs.end(), seg) != c.segs.end(); }
@@ -271,6 +299,8 @@ struct AttentionSubProof {
     nW = A.tableWords() / WPE;
     seam.plan(nW, in.hb);
     ns = (u32)msg;
+    nMsgBase = nMsg, nLinBase = nLin, rowsBase = own.rows;
+    setChunk(A.cf.p0);
   }
   /* An SC3 (vf_sumcheck_attention.h) is the sumcheck of sum_b sum_x W_b(x) A_b(x) B_b(x), W_b
      public; A*_b, B*_b: its end values. `nvKF` to `nvH` give its number of variables, in plan() and
@@ -306,9 +336,9 @@ struct AttentionSubProof {
     const int lt = cf.lt, lB = cf.lB, lgk = cf.lgk, ldh = cf.ldh, lmS = cf.lmS, lnT = A.lnT, ls = A.ls, nM = A.nM,
               nD = A.nD, nR = A.nR, lI = A.lI, lnTP = A.lnTP;
     const bool rR = cf.lP != 0;
-    // The keys of earlier chunks (p0 > 0) are claimed on the session's tables of keys and values,
-    // which milestone 5b of docs/chunked-sessions-design.md adds; until then only p0 = 0.
-    if (cf.p0) refuse(G_ + "af-shape-prefix");
+    // The keys of earlier chunks (p0 > 0) are claimed on the session's earlier KV tables (step 7b).
+    const u64 kP = cf.p0 / A.T;
+    if (cf.p0 % A.T || kP * A.T > ((u64)1 << cf.lP) || (kP && !rR)) refuse(G_ + "af-shape-prefix");
     const u64 H = cf.H, T = A.T, B = A.B, nT = A.nT, hP = A.hP, G = A.G, HA = A.HA, dh = A.dh, dq = A.dq, Lam = A.Lam;
     vector<ACall> &calls = A.calls;
     double tl0 = now();
@@ -478,6 +508,16 @@ struct AttentionSubProof {
           sc3Row(F, k.sc, k.W, calls[q].c.name);
           kfs.push_back(std::move(k));
         }
+    // An FR segment's number among the FR segments, in the order of kfs (step 7b's points).
+    auto nFRof = [&](const KF &k) -> size_t {
+      size_t n = 0;
+      for (const KF &q : kfs) {
+        if (&q == &k) return n;
+        n += q.seg == sFR;
+      }
+      refuse(G_ + "internal-prefix-points");
+      return 0;
+    };
     // Step 5. ACC, ZO, ZC: acc, Z o, Z at WL's inner point; RH, RHP: rh, rhp there. The SC3 of Z o.
     ACall *cWL = nullptr, *cIX = nullptr, *cW = nullptr;
     for (auto &c : calls) {
@@ -586,6 +626,42 @@ struct AttentionSubProof {
     // Step 7b, sessions (docs/chunked-sessions-design.md, 3.3.2): TIE_(x, lam), x = 0 keys after
     // RoPE, 1 values, at (zgW; ziW, zcW), slot sTie + x Lam + lam; then their merge onto the chunk's
     // KV table, whose end value leaves the sub-proof as a pending row on that table.
+    // Before it (milestone 5c-2), for each earlier chunk's table t < kP: the values PV_(n, lam, t)
+    // at the points n (FR segments, then region R's value product, then the key at the index), slot
+    // sPf[t] + n Lam + lam, and their merge onto table t.
+    vector<u32> sPf(kP);
+    pf.assign(kP, PrefixMerge());
+    pfX.clear(), pfCol.clear(), pfHk.clear();
+    if (kP) {
+      // A point: kind x, the position's coordinates (the table's number in their high bits), channel, head.
+      auto point = [&](int x, vector<Ex> pos, const Ex *ch, const Ex *hk) {
+        pfX.push_back(x);
+        vector<Ex> col(pos.end() - (ptrdiff_t)lt, pos.end());
+        col.insert(col.end(), ch, ch + ldh);
+        pfCol.push_back(std::move(col));
+        pfHk.push_back(vector<Ex>(hk, hk + lgk));
+      };
+      for (auto &k : kfs)
+        if (k.seg == sFR) {
+          const Ex *r = k.sc.r.data();
+          vector<Ex> pos(r + lgk + lnT, r + lgk + lnT + A.lnTP);
+          pos.insert(pos.end(), k.zj.begin(), k.zj.end());
+          point(0, pos, r + (k.sc.r.size() - ldh), r);
+        }
+      {
+        const Ex *r = vpr.r.data();
+        point(1, vector<Ex>(r + lgk + lnT, r + lgk + lnT + A.lnTP + lB), zcW, r);
+      }
+      point(0, vector<Ex>(pj, pj + lI), rc, pg);
+      const size_t vals = prefixValues();
+      if (pfX.size() * Lam != vals) refuse(G_ + "internal-prefix-points");
+      for (u64 t = 0; t < kP; t++) {
+        sPf[t] = send(vals);
+        vector<u32> sv(vals);
+        for (size_t a = 0; a < vals; a++) sv[a] = sPf[t] + (u32)a;
+        pf[t].m = wsForkMerge(F, tr, slot, lt + ldh, sv, pf[t].rho);
+      }
+    }
     u32 sTie = 0;
     if (rR) {
       sTie = send(2 * Lam);
@@ -837,10 +913,16 @@ struct AttentionSubProof {
               for (size_t b = 0; b < k.pw.size(); b++) {
                 const PW &w = k.pw[b];
                 F.lin(sc3A(k.sc, b) - overG(rgK, [&](u64 g) { return XL(k.tQ, A.atQ, w.lam, g * HA + w.a, rcK); }));
-                // FR: the keys of positions below p0 (none while p0 = 0) and 0 from p0 on.
-                if (k.seg == sFR)
-                  F.lin(sc3B(k.sc, b));
-                else
+                // FR: the keys of positions below p0, on the earlier chunks' tables (step 7b), 0 from p0 on.
+                if (k.seg == sFR) {
+                  Aff f = sc3B(k.sc, b);
+                  const Ex *r = k.sc.r.data();
+                  vector<Ex> pos(r + lgk + lnT, r + lgk + lnT + A.lnTP);
+                  pos.insert(pos.end(), k.zj.begin(), k.zj.end());
+                  for (u64 t = 0; t < kP; t++)
+                    affAdd(f, S_(sPf[t] + (u32)(nFRof(k) * Lam + w.lam)), m1 * eqAt(pos.data(), cf.lP - lt, t));
+                  F.lin(f);
+                } else
                   F.lin(sc3B(k.sc, b) - overG(rgK, [&](u64 g) { return XL(k.tK, A.atK, w.lam, g, rcK); }));
               }
               const Ex LW = sumW(k.pw), L128 = eS(LW, 128);
@@ -968,7 +1050,10 @@ struct AttentionSubProof {
           const PW &w = pwW[b];
           F.lin(sc3A(vpr, b) -
                 (plane(tVR, 3, w.lam, w.a, ptR, 2) + affC(eI(128)) + plane(tVR, 4, w.lam, w.a, ptR, 2) * eI(256)));
-          F.lin(sc3B(vpr, b) - affC(gamP[1]));
+          Aff f = sc3B(vpr, b) - affC(gamP[1]);
+          const Ex *r = vpr.r.data() + lgk + lnT; // the position j = J B + jl, lP bits
+          for (u64 t = 0; t < kP; t++) affAdd(f, S_(sPf[t] + (u32)(nFRp * Lam + w.lam)), m1 * eqAt(r, cf.lP - lt, t));
+          F.lin(f);
         }
       }
       // Source for a maximum taken from the prover and proved by two conditions: Liu, Xie, Zhang, "zkCNN: Zero
@@ -995,8 +1080,11 @@ struct AttentionSubProof {
         // KC at pj: the chunk's own keys are at positions p0 .. p0 + T - 1 (the high lI - lt bits
         // of pj give the chunk), those below p0 on earlier chunks' tables (none while p0 = 0).
         const Ex own = eqAt(pj, lI - lt, cf.p0 / T);
-        for (u64 lam = 0; lam < Lam; lam++)
-          F.lin(S_(sKC + (u32)lam) - overG(pg, [&](u64 g) { return XL(qKx, A.atK, lam, g, rc); }) * own);
+        for (u64 lam = 0; lam < Lam; lam++) {
+          Aff f = S_(sKC + (u32)lam) - overG(pg, [&](u64 g) { return XL(qKx, A.atK, lam, g, rc); }) * own;
+          for (u64 t = 0; t < kP; t++) affAdd(f, S_(sPf[t] + (u32)((nFRp + 1) * Lam + lam)), m1 * eqAt(pj, lI - lt, t));
+          F.lin(f);
+        }
         for (size_t b = 0; b < NP; b++) {
           const u64 lam = b / HA, a = b % HA;
           for (int k = 0; k < lI; k++)
@@ -1024,6 +1112,10 @@ struct AttentionSubProof {
       forestPlaneLins(
           F, g1, cf.lmb, [&](int e, u64 col) { return U3at(tBit[e], col); },
           [&](u64 col) { return U3at(tPin, col); });
+      if (kP) {
+        F.section("attention: claim 9a: the merges onto the earlier chunks' KV tables (5c-2)");
+        for (u64 t = 0; t < kP; t++) wsForkLin(F, pf[t].m);
+      }
       if (rR) {
         F.section("attention: claim 9b: the chunk's own keys and values at the tie's point (3.3.2)");
         for (u64 x = 0; x < 2; x++)
@@ -1043,7 +1135,8 @@ struct AttentionSubProof {
          a proof on must have verified it. */
       // The tie's merged value fv' is the one slot that no claim names (vf_weights_merge.h).
       for (u32 j = 0; j < (u32)nMsg; j++)
-        if (isZ(F.LS[j]) != (rR && j == tieM.sFv)) refuse(G_ + "internal-a-free-slot");
+        if (isZ(F.LS[j]) != ((rR && j == tieM.sFv) || std::any_of(pf.begin(), pf.end(), [&](const PrefixMerge &q) { return j == q.m.sFv; })))
+          refuse(G_ + "internal-a-free-slot");
       seam.tl.funsHeld(F, fun); // runs after all claims are listed
     } // ---- the end of the list of claims ----
     // After finish() no claim can be added.

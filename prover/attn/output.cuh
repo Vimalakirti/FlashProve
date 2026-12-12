@@ -34,8 +34,10 @@ struct AOutput {
   // of AP (plan.cuh) with the same names; Sword is the parameter file's line `S` (AP::S before
   // build()). Prints a message and exits with code 2 if APlan::build() or the forward pass does not
   // support them.
-  void init(int lt, int lB, int H, int lgk, int ldh, int Sword, int rx, int kFM, int kFD) {
+  // lP: the parameter file's line lP (0 if absent): region R, the prefix of a session's chunk.
+  void init(int lt, int lB, int H, int lgk, int ldh, int Sword, int rx, int kFM, int kFD, int lP = 0) {
     AP &p = P.p;
+    p.lP = lP;
     p.lt = lt;
     p.lB = lB;
     p.H = H;
@@ -83,6 +85,26 @@ struct AOutput {
     for (int i = 0; i < 16; i++) s16[i] = i;
     CK(cudaMemcpy(shAll, s16.data(), 64, cudaMemcpyHostToDevice));
     CK(cudaMemset(err, 0, 16));
+    if (p.lP) {
+      const size_t n = (size_t)p.PR * p.dkv;
+      K0p = al<i8>(n), K1p = al<i8>(n), vtp = al<i8>(2 * n);
+    }
+  }
+  // A session's chunk at p0 > 0 (milestone 5c-2): as run(), with the prefix's keys and values kPl, vPl
+  // of this layer ([PR][dkv], 0 from p0 on) in region R. p0 = 0 or null kPl: as run().
+  void run_prefix(const i16 *q, const i16 *k, const i16 *v, int sh, i16 *o, cudaStream_t st, const i16 *kPl, const i16 *vPl, int p0) {
+    AP &p = P.p;
+    p.p0 = kPl ? p0 : 0;
+    ARegR rg;
+    if (p.p0) {
+      k_prefix_planes<<<nbk((size_t)p.PR * p.dkv), 256, 0, st>>>(1, p.PR, p.dkv, kPl, vPl, K0p, K1p, vtp);
+      rg.K0 = K0p, rg.K1 = K1p, rg.vt = vtp;
+    }
+    const AOff none{};
+    a_forward(P, shAll + sh, q, k, v, Tt, mo, io, Zo, oh, rem, nullptr, none, none, nullptr, nullptr, nullptr, nullptr,
+              err, ws, st, false, rg);
+    k_attn_output_turn<<<nbk((size_t)p.T * p.dq / 8, 256, 4096), 256, 0, st>>>(oh, p.T, p.H, p.dh, o);
+    p.p0 = 0;
   }
   // q and o are [t][H * dh]. k and v are [t][G * dh], where G is the number of key-value heads.
   // All four must be 16-byte aligned. sh is the layer's attention shift (sh in `KL.bin`), 4 to 12;
@@ -115,6 +137,7 @@ private:
   i16 *oh = nullptr;
   u32 *rem = nullptr, *err = nullptr;
   void *ws = nullptr;
+  i8 *K0p = nullptr, *K1p = nullptr, *vtp = nullptr; // the prefix's limb planes of one layer
   template <class X> X *al(size_t n, hz::Place place = hz::OWN) {
     X *p_ = nullptr;
     const size_t b = (n * sizeof(X) + 255) & ~(size_t)255;

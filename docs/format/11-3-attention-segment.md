@@ -239,8 +239,8 @@ the line nothing below applies and the segment is the one described above. This 
 
 - *Numbers.* PR = 2^lP prefix key positions, PR >= T; lI = clog2(PR + T), the bits of an absolute
   key position, lI <= 16; nTP = PR / B; nR = lgk + lt + lP. A chunk proves positions p0 .. p0 + T - 1,
-  p0 = k T for chunk k; `cp_verify` takes p0 = 0 only until the session's tables of keys and values
-  are read (milestone 5c-2).
+  p0 = k T for chunk k of a session; `cp_verify -session` sets p0 for each chunk (a single proof
+  has p0 = 0).
 - *Calls.* The call lists must be `KR RM RD RR|KFD FM FD FR|R16 WL IX|WH WH|`: segment `RR` in the
   call of kind `KR`, segment `FR` in the call of kind `KFD`, each of nR key bits.
 - *Cells.* `as` holds region R's five planes after those of regions M and D: plane x of piece
@@ -258,6 +258,19 @@ the line nothing below applies and the segment is the one described above. This 
 - *`U3`.* `as` has a fourth table TA_VR at region R's point of the third value product; `qa` has no
   table for FR's keys or for region R's values.
 - *IX key.* 2^(16 - lI) (p0 + i - ib(i)), ib(i) an absolute position of lI bits.
+- *The earlier chunks' keys and values (p0 > 0).* For each table t < k = p0 / T, after the end
+  values of SD and before the tie, the segment sends npf Lam values, npf = (the number of `FR`
+  units) + 2, value n Lam + lam for point n: the `FR` units' prefix keys at their (rJ | zj) point
+  (kx), then region R's values at the third value product's point (v), then the keys at SD's point
+  pj (kx); each is sum over hk of eq(zg, hk) X_(lam, hk)(position, channel) on table t, at the point's
+  low lt position coordinates. Then a merge onto table t as for the tie: coefficients rho (one
+  challenge's powers), lt + ldh rounds, end value fv + beta c with c the next entry of table t's
+  index-mask message (the chunk's first message holds one index-mask message per table it reads).
+  The claims of `FR`, of the third value product and KC_lam's subtract sum over t < k of
+  eq(hi, t) times these values, hi the point's position coordinates above the low lt. The
+  merge's row on table t (claim 9a, before the tie's claim 9b) is Gamma(x, g Lam + lam, hk) = sum
+  over the points n of kind x of rho_(n, lam) eq(col_n, rm) eq(zg_n, hk).
+- *Rotary.* Positions p0 + t; the line `trope` hashes the tables over 2^lI positions.
 
 #### What this part does not specify
 

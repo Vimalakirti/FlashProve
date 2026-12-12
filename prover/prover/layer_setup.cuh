@@ -274,7 +274,7 @@ inline int Prover::g_setup_engines(int g) {
     // The arena is memory that three steps of a run use in turn. First: the forward pass's scratch.
     fork_memory.arena_begin();
     K.g.alloc_scratch();
-    attF.init(lt, policy["lB"], H, l2i(Gk), ldh, policy["S"], policy["rx"], policy["kFM"], policy["kFD"]);
+    attF.init(lt, policy["lB"], H, l2i(Gk), ldh, policy["S"], policy["rx"], policy["kFM"], policy["kFD"], args.session ? (int)policy.value("lP") : 0);
     fork_memory.arena_next();
     // The arena's second user: the lookup forest, whose scratch memory is one allocation.
     K.F = new Forest;

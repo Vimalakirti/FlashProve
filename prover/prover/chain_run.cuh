@@ -387,17 +387,19 @@ public:
   // the chunk's own KV table (the first chain's second at_start message), for an attention
   // sub-proof's tie (prover/attn/front.cuh). As index_mask_entry(), without its own-test: the
   // message's table is drawn by the same code (ChainHost::at_start) and sent with it.
-  void kv_mask_entry(T *where) {
-    BLK_REQUIRE(frame_->at_start().size() >= 2, "the chain: a tie asks for a KV mask entry, but the chunk sends no index-mask message for its KV table");
-    blk::MaskSlot slot = context_->st.masks(frame_->at_start().at(1)).take();
+  // Table t: the chunk's t-th KV table read (the at_start message 1 + t; milestone 5c-2).
+  void kv_mask_entry(size_t t, T *where) {
+    BLK_REQUIRE(frame_->at_start().size() >= 2 + t, "the chain: a merge asks for a KV mask entry, but the chunk sends no index-mask message for that KV table");
+    blk::MaskSlot slot = context_->st.masks(frame_->at_start().at(1 + t)).take();
     const blk::E value = context_->mask_value(slot);
     const u64 c[EDEG] = {value.c[0].v, value.c[1].v, value.c[2].v};
     const T x = ext_from(c);
     CK(cudaMemcpyAsync(where, &x, sizeof x, cudaMemcpyHostToDevice, stream_));
     CK(cudaStreamSynchronize(stream_));
-    kv_slots_.push_back(std::move(slot));
+    if (kv_slots_.size() <= t) kv_slots_.resize(t + 1);
+    kv_slots_[t].push_back(std::move(slot));
   }
-  std::vector<blk::MaskSlot> &kv_slots() { return kv_slots_; }
+  std::vector<std::vector<blk::MaskSlot>> &kv_slots() { return kv_slots_; }
 
   // take_back(), lend(): for the caller's own rounds between the calls above, on the CPU or in
   // kernels. take_back() waits for the stream's work, replays the stretch's rounds on the CPU and
@@ -516,7 +518,8 @@ private:
   blk::TableId factors_table_ = blk::NO_ID;
   std::vector<blk::OracleId> own_;  // the present segment's oracle messages so far
   std::vector<blk::E> drawn_;
-  std::vector<blk::MaskSlot> index_slots_, kv_slots_;
+  std::vector<blk::MaskSlot> index_slots_;
+  std::vector<std::vector<blk::MaskSlot>> kv_slots_;
   blk::E index_value_ = blk::E::zero();  // of the entry that was taken last
   std::function<bool(u64, blk::F)> index_mask_coin_;  // see `index_masks_were_drawn`. May hold a bare pointer to the request's `coins`, which `clear_slot` (prover/prover/slot.h) destroys; `end` drops it
   std::function<u64(const blk::F *, u64, const std::vector<u64> &)> index_masks_differ_;  // likewise

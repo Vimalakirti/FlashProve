@@ -138,7 +138,11 @@ print(",".join(map(str, reply)))' \
 `$W` is then the model folder. The arguments after `$W` are the prompt's ids, the number of reply
 tokens and a new file; put your own prompt in place of these 16 ids. The lines print the 49 ids of
 the reply, the last of which is 284. Prompt and reply together may have at most one token more than
-the window, or `extend` raises `WindowFull`.
+the window, or `extend` raises `WindowFull`. Under a parameter file with the line `lP` (a chunked
+session, [docs/chunked-sessions-design.md](../../../docs/chunked-sessions-design.md), 3.3.1) a
+sequence is a whole session of up to 2^lP + T positions: chunk k is positions k T .. k T + T - 1 and
+attends to all earlier ones. `prover/tests/session_requests.py` writes a session's chunk requests
+that way.
 
 Then write the request file. `T` is the window, 2 to the power of the line `lt` of `policy.txt`:
 

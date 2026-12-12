@@ -66,6 +66,12 @@ auto buildLinksH = [&]() -> bool {
     b.Fp = &AH2[g].seam.Fp;
     b.Tp = &AH2[g].seam.Tp;
     b.ns = AH2[g].ns;
+    if (SESSION) { // the mask row must hold the most slots that a chunk's segment takes: the last chunk's
+      const u64 p0 = AH2[g].A.cf.p0;
+      AH2[g].setChunk((u64)(kvMostH - 1) * T);
+      b.ns = std::max(b.ns, AH2[g].ns);
+      AH2[g].setChunk(p0);
+    }
     b.fv = false;
     b.rounds = &AH2[g].rounds;
     linksH.push_back(b);
@@ -295,6 +301,37 @@ auto pendingRowH = [&](blk::VerifierContext &V, blk::OracleId indexMasks, const 
      fv = sum_{x, lam, hk} rho_(x Lam + lam) eq(pt, rm) eq(zg, hk) KV[(x L + g Lam + lam) Gk + hk](rm),
    pt = (zi; zc) the tie's point on the columns, rm the merge's (both the highest column bit first).
    c: the next entry of the chunk's index-mask message for KV claims (`m`). */
+/* The pending row that attention sub-proof g leaves on an earlier chunk's KV table t (milestone
+   5c-2): its merge of step 7b says fv' = fv + beta c with
+     fv = sum_{n, lam, hk} rho_(n Lam + lam) eq(col_n, rm) eq(hk_n, hk) KV_t[(x_n L + g Lam + lam) Gk + hk](rm). */
+auto prefixPendingH = [&](blk::VerifierContext &V, blk::OracleId m, u64 g, u64 t, const blk::LinShape &S) {
+  const AttentionSubProof &X = AH2[g];
+  const int kc = (int)kvMatH.k_col;
+  if (t >= X.pf.size()) refuse("internal-prefix-form");
+  const AttentionSubProof::PrefixMerge &M = X.pf[t];
+  const size_t np = X.pfX.size();
+  if (M.m.rm.size() != (size_t)kc || M.rho.size() != np * Lam) refuse("internal-prefix-form");
+  const u64 Gk = h.Gk;
+  vector<vector<Ex>> vals(2, vector<Ex>(Lam * Gk, eZ()));
+  for (size_t n = 0; n < np; n++) {
+    if (X.pfCol[n].size() != (size_t)kc) refuse("internal-prefix-form");
+    const Ex f = eqPts(X.pfCol[n].data(), M.m.rm.data(), kc);
+    const vector<Ex> eg = eqTab(X.pfHk[n].data(), (int)X.pfHk[n].size());
+    if (eg.size() < Gk) refuse("internal-prefix-form");
+    for (u64 lam = 0; lam < Lam; lam++)
+      for (u64 hk = 0; hk < Gk; hk++) vals[X.pfX[n]][lam * Gk + hk] = vals[X.pfX[n]][lam * Gk + hk] + M.rho[n * Lam + lam] * f * eg[hk];
+  }
+  std::vector<blk::Tensor> gs;
+  for (u64 x = 0; x < 2; x++) {
+    auto values = std::make_shared<vector<blk::E>>(Lam * Gk);
+    for (size_t i = 0; i < Lam * Gk; i++) (*values)[i] = toBlkE(vals[x][i]);
+    std::vector<blk::Tensor> part = blk::member_weights_on_rows(S, (x * h.L + g * Lam) * Gk, std::move(values));
+    gs.insert(gs.end(), part.begin(), part.end());
+  }
+  std::vector<blk::E> psi(kc);
+  for (int i = 0; i < kc; i++) psi[i] = toBlkE(M.m.rm[kc - 1 - i]);
+  return blk::member_pending_row(std::move(gs), std::move(psi), V.st.masks(m).take(), toBlkE(M.m.beta), toBlkE(M.m.fvp));
+};
 auto tiePendingH = [&](blk::VerifierContext &V, blk::OracleId m, u64 g, const blk::LinShape &S) {
   const AttentionSubProof &X = AH2[g];
   const int kc = (int)kvMatH.k_col, lgkT = (int)X.tieZg.size();
@@ -331,7 +368,8 @@ auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::
     const double sFirst = now() - tFirst;
     if (!l) {
       // A session's chunk has one more for the claims on its KV table.
-      if (check.frame().at_start().size() != (SESSION ? 2u : 1u)) refuse("plan-link");
+      // A session's chunk k: one for each of the KV tables 0 .. k that it reads.
+      if (check.frame().at_start().size() != (SESSION ? 2u + chunkH : 1u)) refuse("plan-link");
       atStartH = check.frame().at_start();
       out.index_masks = check.frame().at_start()[0];
       // The index-mask message needs a free entry per pending claim and those that batching them
@@ -390,11 +428,13 @@ auto runChunkLinksH = [&](blk::VerifierContext &V, const blk::ChunkPublic &cx, u
   if (!runLinksH(V, cx.r, out)) return false;
   for (u64 g = 0; g < 2 * NGr + 1; g++)
     if (!forkRan[g]) refuse("internal-fork-not-finished");
-  if (atStartH.size() != 2) refuse("plan-link");
-  out.kv_masks = {atStartH[1]};
+  if (atStartH.size() != 2 + (size_t)k) refuse("plan-link");
+  out.kv_masks.assign(atStartH.begin() + 1, atStartH.end());
   out.kv_pending.clear();
-  out.kv_pending.resize(1);
+  out.kv_pending.resize((size_t)k + 1);
   const blk::LinShape &S = V.ch.get(cx.kv_shape);
-  for (u64 g = 0; g < NGr; g++) out.kv_pending[0].push_back(tiePendingH(V, atStartH[1], g, S));
+  for (u64 t = 0; t <= k; t++)
+    for (u64 g = 0; g < NGr; g++)
+      out.kv_pending[t].push_back(t < k ? prefixPendingH(V, atStartH[1 + t], g, t, S) : tiePendingH(V, atStartH[1 + t], g, S));
   return true;
 };

@@ -933,7 +933,8 @@ auto runForkHidG2 = [&](u64 g) {
             for (u64 i = 0; i < dh / 2; i++) {
               Ex Ct = eZ(), St = eZ();
               for (u64 t = 0; t < T; t++) {
-                const i64 cv = ropeC(l, t, i, false), sv = ropeC(l, t, i, true);
+                // A session's chunk k: absolute positions k T + t (chunkH, cp_verify.cpp).
+                const i64 cv = ropeC(l, (u64)chunkH * T + t, i, false), sv = ropeC(l, (u64)chunkH * T + t, i, true);
                 if (cv) Ct = Ct + eS(et[t], fint(cv));
                 if (sv) St = St + eS(et[t], fint(sv));
               }

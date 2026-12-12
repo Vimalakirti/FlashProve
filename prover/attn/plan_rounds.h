@@ -58,6 +58,11 @@ struct AttentionRounds {
   // Sessions (3.3.2): tie, the values that tie the chunk's own keys and values to its KV table (2
   // Lam; 0 without region R); tie_lk, the merge's rounds, the KV table's column bits lt + ldh.
   unsigned tie = 0, tie_lk = 0;
+  // Sessions (3.3.1, milestone 5c-2): chunk k (p0 = k T) reads the keys and values of the k earlier
+  // chunks' KV tables. prefix_tables: k; prefix_values: the values sent per table (Lam for each FR
+  // segment, for the value product over region R and for the key at the index); each table's values
+  // are merged onto it with tie_lk rounds, before the tie.
+  unsigned prefix_tables = 0, prefix_values = 0;
   unsigned pairs = 0, Lam = 0; // NP = Lam * HA, and Lam
   unsigned plane_messages = 0; // lookup segments RM, RD present in calls of kind KR; 3 scalars each
   // For each lookup segment FM, FD that is present, in the order of the calls: (variables, pieces).
@@ -137,6 +142,14 @@ inline void plan_attention_own(Plan &p, const std::string &where, const Attentio
   plan_psc(p, where + ", the key at the index", attention_scd(lI, x.lgk, x.pairs, x.Lam, x.lt));
   plan_bat_sigma(p, where + ", index bits", x.pairs);
   plan_psc(p, where + ", index bits", attention_sc3(x.bits, x.pairs));
+  for (unsigned t = 0; t < x.prefix_tables; t++) {
+    // The prefix's keys and values read on KV table t, then their merge onto that table.
+    plan_scalars(p, "keys and values of an earlier chunk", where, x.prefix_values);
+    plan_bat_sigma(p, where + ", merge onto an earlier chunk's table", x.prefix_values);
+    PscSize merge;
+    merge.degree.assign(x.tie_lk, 3), merge.degree_Y = 1, merge.values = 1;
+    plan_psc(p, where + ", merge onto an earlier chunk's table", merge);
+  }
   if (x.tie) {
     // The chunk's own keys and values at (ziW, zcW), then their merge onto the chunk's KV table,
     // as the head's merge onto the weight table (prover/head/plan_rounds.h, plan_head_end()).

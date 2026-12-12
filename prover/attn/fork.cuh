@@ -343,6 +343,18 @@ private:
     const size_t oAS = 0, oAH = oAS + A.nAS * A.kAS, oAO = oAH + A.nAH * A.eAH, oQA = oAO + A.nAO * A.eAO,
                  oBA = oQA + A.nQA * A.eQA;
     const int nKR = (int)A.psKR.size(), nKF = (int)A.psKF.size(), qE = A.qE, lI = p.lI;
+    // Milestone 5c-2: the slots of the reads of the earlier chunks' tables come right before the
+    // tie's, the last that the sub-proof sends (front.cuh, step 7b). Point n's values on table t
+    // start at sPf0 + t pfStride + n Lam; pfOf(n, t) is their factor in the claims.
+    const size_t tieSlots = p.lP ? 2 * (size_t)p.Lam + CSumcheck::slots(A.tieLk(), 1, 1) : 0,
+                 sPf0 = slCl + A.nSend - tieSlots - (size_t)A.nPf * A.pfStride();
+    auto pfTerms = [&](int n, int lam) {
+      AF g;
+      for (int t = 0; t < A.nPf; t++)
+        g = g + slot(sPf0 + (size_t)t * A.pfStride() + (size_t)n * p.Lam + (size_t)lam, Sy(A.pfEq + (size_t)n * A.nPf + t));
+      return g;
+    };
+    int nFRseen = 0; // FR segments before the current one, in psKF's order
     const bool rR = p.lP != 0;
     auto insOf = [&](const AFront::PS &x) {
       std::vector<int> in;
@@ -457,12 +469,13 @@ private:
         const T *erg = W.eq(rr, lg), *hi = W.eq(rr + nv - ldh, ldh - ls);
         for (int b = 0; b < x.cnt; b++) {
           W.lin(W.shown(R, 2 * b) - XLqG(A.qiQ[f], 0, in[b] / HA, in[b] % HA, erg, hi, Sy()));
-          // FR: the prefix's keys, 0 from p0 on (p0 = 0: all of them); not in qa.
+          // FR: the prefix's keys, on the earlier chunks' tables (step 7b), 0 from p0 on; not in qa.
           if (x.seg == A_FR)
-            W.lin(W.shown(R, 2 * b + 1));
+            W.lin(W.shown(R, 2 * b + 1) - pfTerms(nFRseen, in[b] / HA));
           else
             W.lin(W.shown(R, 2 * b + 1) - XLqG(A.qiK[f], 1, in[b] / HA, 0, erg, hi, Sy()));
         }
+        nFRseen += x.seg == A_FR;
         rhs = rhs + slot(sl + 5) - slot(sl + 6) - slot(sl) - slot(sl + 1, Sy(hE(256))) + slot(sl + 2, Sy(h2(32))) +
               slot(sl + 3, Sy(h2(33))) + slot(sl + 4, Sy(h2(41)));
         sl += 7 + AFront::sc3n(nv, x.cnt);
@@ -580,9 +593,9 @@ private:
       for (int b = 0; b < NP; b++) {
         W.lin(W.shown(R, 2 * b) - planeA(1 + dg, dg, 3, inW[b], eh, Sy()) -
               planeA(1 + dg, dg, 4, inW[b], eh, Sy(hE(256))));
-        // Region R: gam plus the prefix's values, 0 from p0 on (p0 = 0: all of them); not in qa.
+        // Region R: gam plus the prefix's values, on the earlier chunks' tables, 0 from p0 on; not in qa.
         if (dg == 2)
-          W.lin(W.shown(R, 2 * b + 1));
+          W.lin(W.shown(R, 2 * b + 1) - pfTerms(A.nFRs, inW[b] / HA));
         else
           W.lin(W.shown(R, 2 * b + 1) - XLqG(qE + 1 + dg, 2, inW[b] / HA, 0, erg, hiW, Sy()));
       }
@@ -615,7 +628,7 @@ private:
       // KC at pj is the chunk's own keys times eq(pj_hi, p0 / T) (ownJ), plus earlier chunks'.
       const T *epg = W.eq(A.rps + lI, lg);
       for (int lam = 0; lam < Lam; lam++)
-        W.lin(W.shown(RD, lam) - XLqG(qE + 4, 1, lam, 0, epg, hiF, Sy(A.ownJ)));
+        W.lin(W.shown(RD, lam) - XLqG(qE + 4, 1, lam, 0, epg, hiF, Sy(A.ownJ)) - pfTerms(A.nFRs + 1, lam));
       for (int in = 0; in < NP; in++)
         for (int kp = 0; kp < lI; kp++) W.lin(W.shown(RD, Lam + in * lI + kp) - ibG(nKF + 4, in, kp, epg, Sy()));
       sl += a_scd_nout(lI, lg, Lam, NP, lt);
@@ -631,6 +644,11 @@ private:
       sl += AFront::sc3n(A.nvH, NP);
     }
     // Sessions (docs/chunked-sessions-design.md, 3.3.2): the tie's 2 Lam values, then its merge.
+    if (sl != sPf0) {
+      printf("attention: internal error: the walk puts the earlier tables' reads at slot %zu, not %zu\n", sPf0, sl);
+      exit(4);
+    }
+    sl += (size_t)A.nPf * A.pfStride();
     const size_t sTie = sl, sTieM = sl + 2 * (size_t)Lam;
     if (rR) sl += 2 * (size_t)Lam + CSumcheck::slots(A.tieLk(), 1, 1);
     if (sl != slCl + A.nSend) {
@@ -641,6 +659,15 @@ private:
     }
     // The forest's three claims on its multiplicity planes, read from bA_g's tables TB_0, TB_1, TP.
     walk_forest_planes(W, A.FO, forest, 3, oBA, oBA + A.kB, oBA + 2 * A.kB, p.lmb);
+    // Claim 9a (5c-2): each merge onto an earlier chunk's table: it starts from sum_a rho_a PV_a; its
+    // end value leaves the sub-proof as a pending row on that table.
+    for (int t = 0; t < A.nPf; t++) {
+      const size_t s0_ = sPf0 + (size_t)t * A.pfStride(), nv = (size_t)A.npf * Lam;
+      std::vector<const T *> rm(A.tieLk());
+      for (int j = 0; j < A.tieLk(); j++) rm[j] = A.pfRm + (size_t)t * 64 + j;
+      const Rec M = W.psc(1, rm, s0_ + nv, 1, 1, nullptr);
+      W.row(M, rng(0, s0_, 1, nv, A.pfRho + (size_t)t * nv));
+    }
     if (rR) {
       // Claim 9b: TIE_(x, lam) is the chunk's own k (x = 0) or v (x = 1) at (zgW; ziW, zcW), read
       // from qa's table qTie (qE + 5). Then the merge's row: it starts from sum_a rho_a TIE_a; its
@@ -725,6 +752,7 @@ public:
     x.bits = (unsigned)A.nvH;
     x.lI = (unsigned)A.P.p.lI, x.value_r = A.P.p.lP ? (unsigned)A.nvR : 0;
     x.tie = A.P.p.lP ? 2u * (unsigned)A.P.p.Lam : 0, x.tie_lk = A.P.p.lP ? (unsigned)A.tieLk() : 0;
+    x.prefix_tables = (unsigned)A.nPf, x.prefix_values = A.nPf ? (unsigned)(A.npf * A.P.p.Lam) : 0;
     // The powers of the last round's challenge batch W's claims, then the range check's equations.
     // HT.leads: one entry per matrix (a claim ties Z to its cells), one per table and run of rows.
     x.rows = W.nclaim + HT.equations(HT.leads.size() - (size_t)HT.NM);

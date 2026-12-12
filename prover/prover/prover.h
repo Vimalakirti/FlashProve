@@ -563,6 +563,7 @@ struct Prover {
   // plans of the first and second chains; and each chunk's KV table, committed before its first chain.
   std::unique_ptr<blk::SessionConfigured> session_frame;
   struct KvTable {
+    std::vector<i16> kx, v; // the chunk's keys after RoPE and values, [layer][t][dkv], for later chunks
     blk::KvEntries M;                            // rows (x L + l) Gk + hk, columns t 2^ldh + ch: hidden values
     std::unique_ptr<blk::IndexCpu> index;
     blk::IndexName name;
@@ -586,6 +587,18 @@ struct Prover {
   void session_member_kv(Slot &s); // the ties' rows on the chunk's KV table: chain_member_and_seal()
   void session_kv_end();
   std::vector<AFront::TieHost> tie_hosts; // per layer group: its attention sub-proof's tie, for the chunk's end
+  // Milestone 5c-2: per layer group, per earlier table t: what its merge onto t leaves (front.cuh).
+  std::vector<std::vector<AFront::PrefixHost>> prefix_hosts;
+  // AGv[v]: the attention sub-proofs of a session's chunk v (p0 = v T), each with its own walk; AG is
+  // AGv[session_chunk] while chunk session_chunk is planned or proved (session_use_chunk()).
+  std::vector<std::vector<AGr>> AGv;
+  int session_chunk = 0;
+  void session_use_chunk(int k, bool for_planning); // AG, the attention links' first moments, RoPE
+  // The prefix's keys and values of group g for the current chunk ([lam][PR][dkv], 0 from p0 on) and
+  // their limb planes, on the GPU; then the attention sub-proof and the forward pass read them.
+  i16 *pfK = nullptr, *pfV = nullptr;
+  i8 *pfK0 = nullptr, *pfK1 = nullptr, *pfVt = nullptr;
+  void session_prefix_load(int g);
   // The three public files' bytes, in the order in which they are hashed into the configuration
   // digest: the parameter file, the layout file, the quantization scales (the bytes of KL.bin).
   // Valid once read_inputs() has returned.

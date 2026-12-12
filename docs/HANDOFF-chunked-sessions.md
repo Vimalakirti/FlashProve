@@ -43,10 +43,10 @@ Port zkMoE's ideas into FlashProve:
 | M1-M2: `exr 1` / `exr 2` expert-in-rows layout, sparse routed claims | f5266924, b1f341b4 | done; tamper test `prover/tests/exr2_sparse_test.sh` |
 | M3: `cp_prove -session` (streamed chunks, opening at close) | a305b117 | done; `prover/tests/session_test.sh` |
 | M5a: KV tables settled at close (library) | 695302c6 | done; `blocks/frame/session_kv.h`, test `blocks/frame/tests/session_kv_test.cpp`; whole `blocks` suite passes |
-| M5c-1: region R (prefix attention), p0 = 0 | WIP commit after 695302c6 | in progress, see below |
-| M5b: prover commits a KV table per chunk; chunk and session files; `cp_verify` session mode | | not started (library side is in M5a) |
-| M5c-2: p0 > 0 (prefix keys and values from KV tables, merges, tie claim, RoPE at p0, `trope` over 2^lI) | | not started |
-| Forward pass of the model with prefix KV kept on the GPU (`AOutput` in `prover/attn/output.cuh` has lP = 0) | | not started |
+| M5c-1: region R (prefix attention), p0 = 0 | 52fe0f1a, d90e7b94 | done |
+| M5b: prover commits a KV table per chunk; chunk and session files; `cp_verify` session mode | d90e7b94 | done |
+| M5c-2: p0 > 0 (prefix keys and values from KV tables, merges, tie claim, RoPE at p0, `trope` over 2^lI) | this branch, after d90e7b94 | done; 3-chunk session YES, tamper tests refused |
+| Forward pass of the model with prefix KV kept on the GPU (`AOutput` in `prover/attn/output.cuh` has lP = 0) | with M5c-2 | done (`AOutput::run_prefix`); checked against `integer_model` with a session's lines: `prover/tests/session_requests.py` |
 | Y-lite expert hiding; SCH sumcheck compacted to the used experts | | not started |
 | Hiding argument for the new tables (document it) | | not started |
 | Full size 4096: rotary tie check beyond 2^10 (`scales/tests/table_ties.py`, `rotaryServed` in `vf_common.h`); 4-byte softmax remainder in the verifier (wd = 4) | | not started |

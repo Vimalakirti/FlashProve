@@ -205,9 +205,17 @@ static int LP = 0;
    reads its own table only (prefix_claims 0). */
 static bool SESSION = false;
 static blk::KvMatrix kvMatH;
+// Milestone 5c-2: chunk k (p0 = k T) reads the earlier chunks' tables too; a session holds at most
+// 2^lP / T + 1 chunks. chunkPlanH(k) sets every attention sub-proof's counts for chunk k (chunkH).
+static unsigned kvMostH = 1, chunkH = 0;
+static std::function<void(unsigned)> chunkPlanH;
 static blk::KvShapes kvOfH(const std::vector<std::string> &, const blk::Parameters &) {
   blk::KvShapes k;
   k.m = kvMatH;
+  k.most_chunks = kvMostH;
+  k.before_chunk = [](unsigned c) {
+    if (chunkPlanH) chunkPlanH(c);
+  };
   if (!k.m.rows) k.refused = "no table of keys and values: the parameter file has no line lP";
   return k;
 }
@@ -1642,11 +1650,13 @@ static int runStage(const StageInputs &in) {
     double ang = (double)t * pow((double)h.theta0, -2.0 * (double)i / (double)dh);
     return (i64)round((double)(1u << h.cs) * (sine ? sin(ang) : cos(ang)));
   };
-  // The statement's RoPE hash. Format: docs/format/FORMAT.md, "The digests".
+  // The statement's RoPE hash. Format: docs/format/FORMAT.md, "The digests". With a line lP it
+  // covers 2^lI positions, lI = clog2(2^lP + T): a session's chunks rotate at absolute positions.
   {
     vector<u32> w;
+    const u64 nRope = LP ? 1ull << clog2((1ull << LP) + T) : T;
     for (int sine = 0; sine < 2; sine++)
-      for (u64 t = 0; t < T; t++)
+      for (u64 t = 0; t < nRope; t++)
         for (u64 i = 0; i < dh / 2; i++) w.push_back((u32)(ropeC(~0ull, t, i, sine) + 4096));
     u32 hh[DW];
     earlier_hash_h_digest(hh, 72, w.data(), w.size());
@@ -2236,7 +2246,12 @@ static int runStage(const StageInputs &in) {
   std::function<int()> planEndH; // the last output of a -plan call and its exit status
   if (SESSION) {
     if (!LP) refuse("session-needs-lP");
-    kvMatH = blk::KvMatrix{2 * h.L * h.Gk, (unsigned)(lt + ldh), NGr, 0};
+    kvMatH = blk::KvMatrix{2 * h.L * h.Gk, (unsigned)(lt + ldh), NGr, NGr};
+    kvMostH = (unsigned)(((u64)1 << LP) / T + 1);
+    chunkPlanH = [&](unsigned c) {
+      chunkH = c;
+      for (u64 g = 0; g < NGr; g++) AH2[g].setChunk((u64)c * T);
+    };
   }
   if (!buildLinksH()) {
     printf("PLAN ONLY: no proof was checked\n");
@@ -2562,6 +2577,7 @@ static int runStage(const StageInputs &in) {
       loadChunkH = [&](unsigned k) {
         if (k >= J) refuse("internal-session-order");
         loadStatementH(ask.chunkReq[k], ask.chunkY[k], true);
+        chunkPlanH(k);
       };
       const vector<blk::u8> sfile(ask.sessionB->begin(), ask.sessionB->end());
       int bad = -1;

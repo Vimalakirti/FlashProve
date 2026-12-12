@@ -134,6 +134,33 @@ struct AFront {
     }
   } tieH;
   int tieLk() const { return P.p.lt + P.p.ldh; }
+  // Sessions, milestone 5c-2 (docs/chunked-sessions-design.md, 3.3.1): chunk k = p0 / T reads the
+  // keys and values of the earlier chunks' KV tables t < k (nPf of them, fixed for this object). In
+  // step 7b, before the tie, for each table t: the values PV_(n, lam, t) at the npf points n (each FR
+  // segment's score point, region R's value product, the key at the index), then their merge onto
+  // table t, whose end value goes out as fv + beta c (c from table t's index-mask message, which
+  // pfMaskEntry fetches). pfEq[n nPf + t]: eq(the high bits of point n's position, t), the factor of
+  // PV_(n, lam, t) in the claims on the end values of FR, VR and the SCD.
+  int nPf = 0, npf = 0, nFRs = 0;
+  size_t pfStride() const { return (size_t)npf * P.p.Lam + CSumcheck::slots(tieLk(), 1, 1); }
+  T *pfEi = nullptr, *pfEc = nullptr, *pfEg = nullptr, *pfY = nullptr, *pfVals = nullptr, *pfRho = nullptr, *pfEp = nullptr,
+    *pfTt = nullptr, *pfRm = nullptr, *pfKa = nullptr, *pfFv = nullptr, *pfBeta = nullptr, *pfC = nullptr, *pfOnes = nullptr,
+    *pfEq = nullptr, *pfPts = nullptr;
+  CSumcheck pfSC;
+  std::function<void(int, T *)> pfMaskEntry;
+  // For the request's end: what each merge leaves as a pending row on table t (session_kv.cuh).
+  struct PrefixHost {
+    std::vector<T> rho, eps, eg, rm; // rho [npf Lam], eps [npf] = eq(col_n, rm), eg [npf G]
+    std::vector<int> x;              // [npf]: 0 keys, 1 values
+    T beta{}, fv{}, c{};
+    void wipe() {
+      for (auto *v : {&rho, &eps, &eg, &rm})
+        if (!v->empty()) explicit_bzero(v->data(), v->size() * sizeof(T));
+      rho.clear(), eps.clear(), eg.clear(), rm.clear(), x.clear();
+      explicit_bzero(&beta, sizeof beta), explicit_bzero(&fv, sizeof fv), explicit_bzero(&c, sizeof c);
+    }
+  };
+  std::vector<PrefixHost> pfH;
   std::vector<PS *> asp;         // psKR, then psKF
   PS psW, psX, psH;              // the units of WL, IX and WH
   int cR = -1, cX = -1, cH = -1; // their calls
@@ -409,6 +436,11 @@ struct AFront {
              sc3n(nvF, NI) + a_scd_nout(p.lI, lg, Lam, NI, lt) + sc3n(nvH, NI);
     if (p.lP) nSend += 1 + sc3n(nvR, NI);
     if (p.lP) nSend += 2 * (size_t)Lam + CSumcheck::slots(lt + ldh, 1, 1); // the tie and its merge
+    nFRs = 0;
+    for (auto &s_ : psKF) nFRs += s_.seg == A_FR;
+    npf = p.lP ? nFRs + 2 : 0;
+    nPf = p.lP ? p.p0 / Tn : 0;
+    nSend += (size_t)nPf * pfStride(); // the reads of the earlier chunks' tables (5c-2)
     const size_t nBig = (size_t)NI << std::max(std::max(std::max(nvF, nvFM), std::max(nvM, nvH)), std::max(nvFR, nvR));
     {
       hz::Late late; // AA and BA are first used after `hz::late_hook`
@@ -528,6 +560,26 @@ struct AFront {
       tieT = dalA<T>(K);
       tieBk = dalA<T>((size_t)p.Lam * p.G * p.T);
       tieSC.setup();
+      if (nPf) {
+        const size_t np = (size_t)npf;
+        pfEi = dalA<T>(np * p.T);
+        pfEc = dalA<T>(np * p.dh);
+        pfEg = dalA<T>(np * p.G);
+        pfY = dalA<T>(np * p.Lam * K);
+        pfVals = dalA<T>((size_t)nPf * np * p.Lam);
+        pfRho = dalA<T>((size_t)nPf * np * p.Lam);
+        pfEp = dalA<T>(np * K);
+        pfTt = dalA<T>(np * K);
+        pfRm = dalA<T>((size_t)nPf * 64);
+        pfKa = dalA<T>((size_t)nPf * np);
+        pfFv = dalA<T>((size_t)nPf);
+        pfBeta = dalA<T>((size_t)nPf);
+        pfC = dalA<T>((size_t)nPf);
+        pfOnes = dalA<T>(np);
+        pfEq = dalA<T>(np * nPf);
+        pfPts = dalA<T>(np * 4 * 64); // per point: the position's low lt bits, the channel, the head, the high bits
+        pfSC.setup();
+      }
       W0VR = dalA<T>((size_t)p.G * p.nT * p.nTP);
       wvR = dalA<T>((size_t)p.nT * p.nTP);
       h4R = dalA<T>(4);
@@ -600,8 +652,8 @@ struct AFront {
       if (e_ < ((size_t)1 << P.C[i].n))
         kA_fill16<<<nbk(((size_t)1 << P.C[i].n) - e_), 256>>>(K[i] + e_, ((size_t)1 << P.C[i].n) - e_, (u16)P.C[i].pk0);
     }
-    if (P.p.lP && P.p.p0 > 0) {
-      // The prefix's keys and values from a session's earlier chunks: milestone 5b.
+    if (P.p.lP && P.p.p0 > 0 && (!kP || !vP || !rgR.K0 || !rgR.K1 || !rgR.vt)) {
+      // The prefix's keys and values from a session's earlier chunks (session_kv.cuh, session_prefix_load).
       printf("attention: internal error: a chunk after the first needs the session's keys and values\n");
       exit(4);
     }
@@ -917,6 +969,92 @@ struct AFront {
       a_s3_run(sH, nvH, 0, NI, om5, W0H, wk, h4H, tr, o_, rrH, As, Bs, nws(), s0, e0);
       o_ += sc3n(nvH, NI);
       a_eq(rrH, lt, phiAH[nKF + 5]);
+      if (nPf) {
+        // Milestone 5c-2: per earlier table t, the values at the npf points, then their merge onto t.
+        const int lk = tieLk();
+        const size_t K = (size_t)1 << lk;
+        if (K != (size_t)Tn * dh || !kP || !vP || !pfMaskEntry) {
+          printf("attention: internal error: the reads of the earlier chunks' tables lack their keys, values or masks\n");
+          exit(4);
+        }
+        // The points: n < nFRs an FR segment's (cube hk, I, J, ch; position (J, zj)), then region R's
+        // value product (hk, I, J, jl; channel zcW), then the SCD's key (pj, pg; channel rc).
+        // pfPts[n][0..]: position's low lt bits | channel | head | position's high bits.
+        std::vector<int> xs, nhi;
+        {
+          int n = 0;
+          auto put = [&](int x, const std::vector<std::pair<const T *, int>> &pos, const T *ch, const T *hk) {
+            T *d = pfPts + (size_t)n * 4 * 64;
+            int npos = 0;
+            for (auto &q : pos) npos += q.second;
+            std::vector<std::pair<const T *, int>> flat; // the position's coordinates one by one
+            for (auto &q : pos)
+              for (int i = 0; i < q.second; i++) flat.push_back({q.first + i, 1});
+            const int hiN = npos - lt;
+            for (int i = 0; i < lt; i++) CK(cudaMemcpyAsync(d + i, flat[(size_t)(hiN + i)].first, sizeof(T), cudaMemcpyDeviceToDevice, 0));
+            CK(cudaMemcpyAsync(d + 64, ch, (size_t)ldh * sizeof(T), cudaMemcpyDeviceToDevice, 0));
+            CK(cudaMemcpyAsync(d + 128, hk, (size_t)lg * sizeof(T), cudaMemcpyDeviceToDevice, 0));
+            for (int i = 0; i < hiN; i++) CK(cudaMemcpyAsync(d + 192 + i, flat[(size_t)i].first, sizeof(T), cudaMemcpyDeviceToDevice, 0));
+            xs.push_back(x), nhi.push_back(hiN);
+            n++;
+          };
+          for (int f = 0; f < nKF; f++) {
+            PS &s_ = psKF[f];
+            if (s_.seg != A_FR) continue;
+            const T *zg = zkp(s_.ci) + s_.n - s_.b, *zj = zg + lg + lslOf(regOf(s_.seg)) + lB, *rr_ = kx[f].rr;
+            put(0, {{rr_ + lg + lnT, p.lnTP}, {zj, lB}}, rr_ + nvFR - ldh, rr_);
+          }
+          put(1, {{rrR + lg + lnT, p.lnTP + lB}}, zcW, rrR);
+          put(0, {{rps, lI}}, rF + lt + lg, rps + lI);
+          if (n != npf) {
+            printf("attention: internal error: the reads of the earlier chunks' tables have %d points, not %d\n", n, npf);
+            exit(4);
+          }
+        }
+        for (int n = 0; n < npf; n++) {
+          T *d = pfPts + (size_t)n * 4 * 64;
+          E.add(d, lt, pfEi + (size_t)n * Tn);
+          E.add(d + 64, ldh, pfEc + (size_t)n * dh);
+          E.add(d + 128, lg, pfEg + (size_t)n * p.G);
+        }
+        E.run();
+        for (int n = 0; n < npf; n++)
+          for (int t = 0; t < nPf; t++) k_eqAt<<<1, 1>>>(pfPts + (size_t)n * 4 * 64 + 192, nhi[(size_t)n], t, pfEq + (size_t)n * nPf + t);
+        k_pf_ones<<<1, 1>>>(pfOnes, npf);
+        const size_t nv = (size_t)npf * Lam;
+        for (int t = 0; t < nPf; t++) {
+          T *vals = pfVals + (size_t)t * nv, *rho = pfRho + (size_t)t * nv;
+          for (int n = 0; n < npf; n++) {
+            T *Y = pfY + (size_t)n * Lam * K;
+            k_pf_y<<<nbk((size_t)Lam * K), 256>>>(p, xs[(size_t)n] ? vP : kP, t, pfEg + (size_t)n * p.G, Y);
+            k_pf_values<<<Lam, 256>>>(K, ldh, Y, pfEi + (size_t)n * Tn, pfEc + (size_t)n * dh, vals + (size_t)n * Lam);
+          }
+          sendl({{vals, (int)nv, nullptr, 0}});
+          kG_rho<<<1, 1>>>(tr, rho, (int)nv);
+          for (int n = 0; n < npf; n++)
+            k_pf_table<<<nbk(K), 256>>>(Lam, K, ldh, pfY + (size_t)n * Lam * K, pfEi + (size_t)n * Tn, pfEc + (size_t)n * dh,
+                                       rho + (size_t)n * Lam, pfEp + (size_t)n * K, pfTt + (size_t)n * K);
+          pfMaskEntry(t, pfC + t);
+          pfSC.run(npf, lk, K, pfEp, pfTt, nullptr, tr, o_, pfRm + (size_t)t * 64, 1);
+          kG_fin<<<1, 1>>>(npf, K, pfEp, pfTt, pfOnes, pfKa + (size_t)t * npf, pfFv + t);
+          kG_merge_end<<<1, 1>>>(tr, pfFv + t, pfC + t, pfBeta + t);
+          CK(cudaGetLastError());
+          o_ += CSumcheck::slots(lk, 1, 1);
+        }
+        CK(cudaDeviceSynchronize());
+        pfH.assign((size_t)nPf, PrefixHost());
+        for (int t = 0; t < nPf; t++) {
+          PrefixHost &h = pfH[(size_t)t];
+          h.rho.resize(nv), h.eps.resize((size_t)npf), h.eg.resize((size_t)npf * p.G), h.rm.resize((size_t)lk), h.x = xs;
+          CK(cudaMemcpy(h.rho.data(), pfRho + (size_t)t * nv, nv * sizeof(T), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(h.eps.data(), pfKa + (size_t)t * npf, (size_t)npf * sizeof(T), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(h.eg.data(), pfEg, h.eg.size() * sizeof(T), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(h.rm.data(), pfRm + (size_t)t * 64, (size_t)lk * sizeof(T), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(&h.beta, pfBeta + t, sizeof(T), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(&h.fv, pfFv + t, sizeof(T), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(&h.c, pfC + t, sizeof(T), cudaMemcpyDeviceToHost));
+        }
+      }
       if (rR) {
         // The tie (docs/chunked-sessions-design.md, 3.3.2): TIE, then its merge onto the chunk's
         // KV table, whose end value goes out as fv + beta c with c from that table's index-mask

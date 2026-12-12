@@ -175,7 +175,7 @@ static inline size_t a_forward_scratch(const AP &p) {
 static inline void a_forward(const APlan &P, const int *shl, const i16 *q, const i16 *k, const i16 *v, const int *Tt,
                              int *mo, int *io, int *Zo, i16 *o, u32 *rem, i8 *as, const AOff &kM, const AOff &kD,
                              const size_t *oRM, const size_t *oFM, const size_t *oRD, const size_t *oFD, u32 *err,
-                             void *ws, cudaStream_t st = 0, bool keys = true) {
+                             void *ws, cudaStream_t st = 0, bool keys = true, const ARegR &rg = ARegR()) {
   const AP &p = P.p;
   const size_t nq = (size_t)p.Lam * p.T * p.dq, nk = (size_t)p.Lam * p.T * p.dkv;
   i8 *Q0 = (i8 *)ws, *Q1 = Q0 + nq, *K0 = Q1 + nq, *K1 = K0 + nk, *vt = K1 + nk;
@@ -183,7 +183,21 @@ static inline void a_forward(const APlan &P, const int *shl, const i16 *q, const
   gf::k_split<<<nbk(nk, 256, 4096), 256, 0, st>>>(k, nk, K0, K1);
   gf::k_splitT<<<dim3(p.T / 64, (p.dkv + 63) / 64, p.Lam), 256, 0, st>>>(p, v, vt);
   a_scores_values(P, shl, Q0, Q1, K0, K1, vt, Tt, mo, io, Zo, o, rem, as, kM, kD, oRM, oFM, oRD, oFD, err,
-                  vt + 2 * nk, st, keys);
+                  vt + 2 * nk, st, keys, rg);
+}
+// Sessions (milestone 5c-2): the limb planes of the prefix's keys and values kP, vP ([lam][PR][dkv]):
+// K0, K1 [lam][PR][dkv] as k_pre_kv() splits k; vt [limb][lam][dkv][PR] as k_splitT() splits v.
+__global__ void k_prefix_planes(int Lam, int PR, int dkv, const i16 *kP, const i16 *vP, i8 *K0, i8 *K1, i8 *vt) {
+  const size_t n = (size_t)Lam * PR * dkv;
+  GSA(i, n) {
+    int a, b;
+    gf::limb2(kP[i], a, b);
+    K0[i] = (i8)a, K1[i] = (i8)b;
+    const size_t c = i % dkv, r = i / dkv, j = r % PR, lam = r / PR;
+    gf::limb2(vP[i], a, b);
+    vt[((size_t)lam * dkv + c) * PR + j] = (i8)a;
+    vt[(((size_t)Lam + lam) * dkv + c) * PR + j] = (i8)b;
+  }
 }
 namespace gf {
 // Copies np byte planes of a tile (channels ch0 .. ch0 + 63, tokens t0 .. t0 + 63) from s to cells

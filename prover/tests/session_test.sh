@@ -8,7 +8,10 @@
 # GAP seconds after the last (default 0: as soon as the previous one is proved), then the file close.
 # Every chunk's proof must verify. Chunk 0 is the kit's request; chunk j > 0 is that request with
 # its first checked position r raised by j, so the chunks differ while every token stays the model's.
-#   BUILD=... tests/session_test.sh <work folder> [N] [GAP]
+# Under a line lP chunk j > 0 attends to the chunks before it, so that rule gives tokens that are not
+# the model's: there set CHUNKS to a folder with 0.req .. N-1.req, which tests/session_requests.py
+# writes from the integer model's first choices.
+#   BUILD=... [CHUNKS=...] tests/session_test.sh <work folder> [N] [GAP]
 set -u
 W=${1:?usage: session_test.sh <work folder> [N] [GAP seconds]}
 N=${2:-4}
@@ -19,6 +22,10 @@ id=$(sed -n 's/^commitment ID: //p' cp_commit.log | tr -d ' ')
 [ -n "$id" ] || { echo "no commitment ID in $W/cp_commit.log"; exit 2; }
 rm -rf session && mkdir -m 700 session session/in session/stage
 for ((j = 0; j < N; j++)); do
+  if [ -n "${CHUNKS:-}" ]; then
+    cp "$CHUNKS/$j.req" "$W/session/stage/$j.req" || exit 2
+    continue
+  fi
   python3 - "$W/in/example.req" "$W/session/stage/$j.req" "$j" <<'PY'
 import struct, sys
 b = bytearray(open(sys.argv[1], 'rb').read())

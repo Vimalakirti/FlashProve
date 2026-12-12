@@ -620,7 +620,13 @@ inline int Prover::plan_memory() {
     }
     CK(cudaMalloc(&slab, slabB));
   }
-  fork_memory.init(2 * NGr + 2);
+  {
+    // Layer sub-proofs, the head's, and the attention objects: one per group at most, for each chunk
+    // of a session with a line lP (setup_attention_forks(): one set per chunk, milestone 5c-2).
+    const long long lP_ = policy.value("lP");
+    const int variants = lP_ && args.session ? (int)((1ll << lP_) / NT + 1) : 1;
+    fork_memory.init(NGr + 2 + NGr * variants);
+  }
   rootCP = nullptr;
   CPh = nullptr;
   {

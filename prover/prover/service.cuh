@@ -156,7 +156,14 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
     snprintf(s.id, sizeof s.id, "%d", j);
     const double arrived = epoch();
     // Under a line lP the chunk's KV table comes first: its first chain names it (session_kv.cuh).
-    if (session_frame && session_kv_table(s)) return the_batch_gets_no_proof(End::Refused, times);
+    if (session_frame) {
+      if (kv_tables.size() >= AGv.size()) {
+        printf("refused (cp-session): the session's configuration holds %zu chunks\n", AGv.size());
+        return the_batch_gets_no_proof(End::Refused, times);
+      }
+      session_use_chunk((int)kv_tables.size(), false); // chunk k's attention sub-proofs, first message, RoPE
+      if (session_kv_table(s)) return the_batch_gets_no_proof(End::Refused, times);
+    }
     wave_carries = false;
     weight_stream.no_walk_follows = false;
     weight_stream.rooms_will_be_lent = false;

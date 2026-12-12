@@ -97,6 +97,21 @@ inline int Prover::build_header() {
     std::vector<short> c((size_t)NT * dh / 2), s((size_t)NT * dh / 2);
     CK(cudaMemcpy(c.data(), FK[0].g.b.Cr, c.size() * 2, cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(s.data(), FK[0].g.b.Sr, s.size() * 2, cudaMemcpyDeviceToHost));
+    if (policy.value("lP")) {
+      // A session's chunks rotate at absolute positions: the digest covers 2^lI of them, lI =
+      // clog2(2^lP + T) (docs/chunked-sessions-design.md, 3.3.1), as ForwardPass::rope_tables() computes them.
+      const long long nP = (long long)1 << (64 - __builtin_clzll((unsigned long long)((1ll << policy.value("lP")) + NT) - 1));
+      const double th = (double)(policy["theta0_lo"] | ((u64)policy["theta0_hi"] << 32));
+      const int hd = dh / 2;
+      auto rha = [](double v) { return (short)(v < 0 ? -floor(-v + 0.5) : floor(v + 0.5)); };
+      c.assign((size_t)nP * hd, 0), s.assign((size_t)nP * hd, 0);
+      for (long long t = 0; t < nP; t++)
+        for (int i = 0; i < hd; i++) {
+          const double an = (double)t * pow(th, -2.0 * i / dh);
+          c[(size_t)t * hd + i] = rha(4096.0 * cos(an));
+          s[(size_t)t * hd + i] = rha(4096.0 * sin(an));
+        }
+    }
     std::vector<u32> tw;
     for (auto v : c) {
       tw.push_back((u32)(v + 4096));

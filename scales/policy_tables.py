@@ -340,7 +340,7 @@ _TABLE_NUMBER = 72  # the domain-separation number of a public table's digest (v
 _OFFSET = 4096  # added to the signed entries of the SiLU and rotary tables, which makes them words
 
 _REQUIRED = ("prof", "NE", "lt", "dh", "cs", "theta0_lo", "theta0_hi", "S", "rx")
-_OPTIONAL = ("eg", "smax", "gcl")
+_OPTIONAL = ("eg", "smax", "gcl", "lP")
 _MOST_DIGITS = 20  # the most digits that a value may have after its leading zeros; the format's values have at most 10
 # The largest values at which every hashed entry is a 32-bit word: a rotary entry plus _OFFSET is not negative, and the
 # first softmax entry, 2^S, is below 2^32.
@@ -376,6 +376,14 @@ def _parameters(lines):
     return found
 
 
+def _rotary_positions(p):
+    """The positions that the rotary tables cover: T = 2^lt, or with a line lP (chunked sessions,
+    docs/chunked-sessions-design.md, 3.3.1) 2^lI, lI = clog2(2^lP + T), the absolute positions of a session."""
+    if "lP" not in p:
+        return 2 ** p["lt"]
+    return 1 << ((2 ** p["lP"] + 2 ** p["lt"]) - 1).bit_length()
+
+
 def digests(lines):
     """The digests of the four tables, in the order of TABLES, each a list of DW words.
 
@@ -392,7 +400,7 @@ def digests(lines):
     hashed = (
         [entry + _OFFSET for entry in silu_table(p.get("eg", 8), p.get("smax", 4095))],
         sigmoid,
-        [entry + _OFFSET for table in rotary_tables(2 ** p["lt"], p["dh"], p["cs"], p["theta0"]) for entry in table],
+        [entry + _OFFSET for table in rotary_tables(_rotary_positions(p), p["dh"], p["cs"], p["theta0"]) for entry in table],
         softmax_table(p["S"], p["rx"]),
     )
     return [hash_words(_TABLE_NUMBER, words) for words in hashed]

@@ -55,3 +55,46 @@ __global__ void k_tie_table(AP p, const i16 *k, const i16 *v, const T *eg, const
 }
 // o[0] = 1, the one coefficient of the merge's single array pair. Launch: one thread.
 __global__ void k_tie_one(T *o) { o[0] = F::one(); }
+
+// Milestone 5c-2: the reads of an earlier chunk's KV table t (docs/chunked-sessions-design.md,
+// 3.3.1). The prefix's keys and values kP, vP are [lam][PR][dkv]; table t holds positions
+// t T .. t T + T - 1. For a point n (its eq tables ei [T], ec [dh], eg [G]):
+//   Y_(n, lam)[pos 2^ldh + ch] = sum_hk eg[hk] X[lam][t T + pos][hk dh + ch],
+//   PV_(n, lam, t) = sum_c ei[c >> ldh] ec[c & (dh - 1)] Y_(n, lam)[c].
+// Y: [lam][K], K = T dh. Grid-stride loop.
+__global__ void k_pf_y(AP p, const i16 *X, int t, const T *eg, T *Y) {
+  const size_t K = (size_t)p.T * p.dh, n = (size_t)p.Lam * K;
+  for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    const int lam = (int)(i / K);
+    const size_t c = i % K;
+    const int pos = (int)(c / p.dh), ch = (int)(c % p.dh);
+    const i16 *row = X + ((size_t)lam * p.PR + (size_t)t * p.T + pos) * p.dkv + ch;
+    T s = F::zero();
+    for (int g = 0; g < p.G; g++) s = F::add(s, F::mulb(eg[g], F::fromi(row[(size_t)g * p.dh])));
+    Y[i] = s;
+  }
+}
+// out[b] = sum_c ei[c >> ldh] ec[c & (dh - 1)] Y[b K + c] for the Lam rows b of one point. Launch:
+// Lam blocks of 256.
+__global__ void __launch_bounds__(256) k_pf_values(size_t K, int ldh, const T *Y, const T *ei, const T *ec, T *out) {
+  const int b = blockIdx.x;
+  const size_t dm = ((size_t)1 << ldh) - 1;
+  T a = F::zero();
+  for (size_t c = threadIdx.x; c < K; c += 256) a = F::add(a, F::mul(F::mul(ei[c >> ldh], ec[c & dm]), Y[(size_t)b * K + c]));
+  a = tie_block_sum(a);
+  if (threadIdx.x == 0) out[b] = a;
+}
+// The merge's arrays for point n: ep[c] = ei[c >> ldh] ec[c & (dh - 1)], Tt[c] = sum_lam rho[lam] Y[lam K + c].
+__global__ void k_pf_table(int Lam, size_t K, int ldh, const T *Y, const T *ei, const T *ec, const T *rho, T *ep, T *Tt) {
+  const size_t dm = ((size_t)1 << ldh) - 1;
+  for (size_t c = blockIdx.x * (size_t)blockDim.x + threadIdx.x; c < K; c += (size_t)gridDim.x * blockDim.x) {
+    ep[c] = F::mul(ei[c >> ldh], ec[c & dm]);
+    T a = F::zero();
+    for (int lam = 0; lam < Lam; lam++) a = F::add(a, F::mul(rho[lam], Y[(size_t)lam * K + c]));
+    Tt[c] = a;
+  }
+}
+// o[0 .. n) = 1. Launch: one thread.
+__global__ void k_pf_ones(T *o, int n) {
+  for (int i = 0; i < n; i++) o[i] = F::one();
+}

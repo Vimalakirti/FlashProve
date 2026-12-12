@@ -44,6 +44,9 @@ inline int Prover::g_commit(int g) {
     CK(w.copy_of ? cudaMemcpyAsync(fork_memory.slab + w.offset, w.copy_of, w.bytes, cudaMemcpyDeviceToDevice,
                                    cudaStreamPerThread)
                  : cudaMemsetAsync(fork_memory.slab + w.offset, w.value, w.bytes, cudaStreamPerThread));
+  // A session's chunk: RoPE at its positions and, after the first, the earlier chunks' keys and
+  // values. After the writes above, which put back the set-up's RoPE tables (positions 0 .. T - 1).
+  if (session_frame) session_prefix_load(g);
   chain_bind(chain.layer(g));
   Q.door.link = chain.layer(g);
   ch::host.blob = [this, g] { // the fork's sections in file order
@@ -619,6 +622,10 @@ inline int Prover::prove_attention_fork(int g) {
       tie_hosts[(size_t)g].wipe();
       tie_hosts[(size_t)g] = std::move(Hd.A.tieH);
       Hd.A.tieH = AFront::TieHost();
+      if (prefix_hosts.size() != (size_t)NGr) prefix_hosts.resize((size_t)NGr);
+      for (auto &h : prefix_hosts[(size_t)g]) h.wipe();
+      prefix_hosts[(size_t)g] = std::move(Hd.A.pfH);
+      Hd.A.pfH.clear();
     }
     fork_memory.run_end();
   }

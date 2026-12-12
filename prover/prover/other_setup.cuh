@@ -19,10 +19,18 @@ inline int Prover::setup_attention_forks() {
   Art = nullptr;
   Aef = nullptr;
   trA = nullptr;
-  {
+  // Under -session with a line lP: one set of objects for each chunk v (p0 = v T) that a session can
+  // hold, as chunk v's attention sub-proofs read v earlier KV tables (milestone 5c-2), which changes
+  // their messages and claims; AG is AGv[0] until session_use_chunk() switches it.
+  const int lP_ = (int)policy.value("lP");
+  // (configure_session() also caps a session at the parameter file's slots.)
+  const int variants = lP_ && args.session ? (int)((1ll << lP_) / NT + 1) : 1;
+  AGv.assign((size_t)variants, std::vector<AGr>(NGr));
+  for (int v = 0; v < variants; v++) {
     // Only list 3 of lookup calls is supported (APlan::makeCallList(), prover/attn/plan.cuh).
     // limit_missed() (prover/common/parameter_file.h) rejects other lists: prover-only-callA-lines.
     std::map<std::vector<int>, AForkHid *> bySh;
+    std::vector<AGr> &AG = AGv[(size_t)v];
     for (int g = 0; g < NGr; g++) {
       std::vector<int> sh;
       for (int lam = 0; lam < Lam; lam++) {
@@ -53,6 +61,7 @@ inline int Prover::setup_attention_forks() {
         p.lmb = policy["lmbA"];
         p.nmin = nmin;
         p.lP = (int)policy.value("lP"); // optional line, 0 if absent: docs/chunked-sessions-design.md, 3.3.1
+        p.p0 = v * NT;                  // chunk v of a session
         p.iota = policy["iotaA_0"]; // 32 + log2(keys per lookup tree), or `AFront::plan` exits
         Hd->A.P.sh = sh;
         Hd->A.P.form = 3;
@@ -69,8 +78,22 @@ inline int Prover::setup_attention_forks() {
       } else {
         AG[g] = AGr{it->second, it->second->add_fork(gid, mq)};
       }
-      chain_plan_later_moments(chain.plan[chain.attention(g)], {{"U3", AG[g].o->U3.K}}, AG[g].o->HT);
+      if (v == 0) chain_plan_later_moments(chain.plan[chain.attention(g)], {{"U3", AG[g].o->U3.K}}, AG[g].o->HT);
     }
+  }
+  AG = AGv[0];
+  if (lP_ && args.session) {
+    // The prefix's keys and values of one layer group, and their limb planes (session_prefix_load).
+    const size_t n = (size_t)Lam * ((size_t)1 << lP_) * dkv;
+    CK(cudaMalloc(&pfK, n * 2));
+    CK(cudaMalloc(&pfV, n * 2));
+    CK(cudaMalloc(&pfK0, n));
+    CK(cudaMalloc(&pfK1, n));
+    CK(cudaMalloc(&pfVt, 2 * n));
+    CK(cudaMemset(pfK, 0, n * 2));
+    CK(cudaMemset(pfV, 0, n * 2));
+  }
+  {
     CK(cudaMalloc(&Aq, (size_t)Lam * NT * dq * 2));
     CK(cudaMalloc(&Ak, (size_t)Lam * NT * dkv * 2));
     CK(cudaMalloc(&Av, (size_t)Lam * NT * dkv * 2));
@@ -184,7 +207,8 @@ inline int Prover::setup_buffers() {
   CK(cudaDeviceSynchronize());
   // [own-test-slot-pads] Pinned host memory for the largest sub-proof's slot pads (message masks).
   size_t most_slots = HH.door.ns;
-  for (int g = 0; g < NGr; g++) most_slots = std::max({most_slots, (size_t)FK[g].h->door.ns, (size_t)AG[g].o->door.ns});
+  for (int g = 0; g < NGr; g++) most_slots = std::max(most_slots, (size_t)FK[g].h->door.ns);
+  for (auto *Hd : AO) most_slots = std::max(most_slots, (size_t)Hd->door.ns); // every chunk's attention objects (AGv)
   if (!slot_pads_second.set_up(most_slots)) {
     printf("no pinned host memory for the test of the slot pads by value (own-test-slot-pads)\n");
     return refused("no-host-memory");
