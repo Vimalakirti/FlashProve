@@ -77,6 +77,8 @@ static inline u64 headFeat(const TenAt &X, u64 hd, u64 dh) {
 // assumes. `lines`: the `callA` lines of docs/format/11-3-attention-segment.md, "The lookup calls".
 struct ACfg {
   int lt = 0, lB = 0, lgk = 0, ldh = 0, ll = 0, S = 0, rx = 0, kFD = 0, lmS = 0, la = 0, lmb = 0, nmin = 0;
+  // Bytes of a division's remainder: 3, or 4 (the parameter file's line S holds S + 32 (wd - 3)).
+  int wd = 3;
   // Sessions (docs/chunked-sessions-design.md, 3.3.1): the prefix region R covers 2^lP key
   // positions before the chunk's; 0: no region R. p0: the chunk's first position, a multiple of T
   // below 2^lP + 1; set for each proof.
@@ -168,7 +170,7 @@ struct AFork {
   // forest (their product trees), so aforkShapeHid() (vf_attention_check.h) sets it after shape().
   u64 kAs = 0, kbA = 0;
   u64 featH = 0, featO = 0, featQ = 0, fillH = 0, fillO = 0, fillQ = 0;
-  u64 oMr = 0, oZr = 0, oIb = 0, oRh = 0, oRhp = 0, oQ = 0, oK = 0, oV = 0, oO = 0;
+  u64 oMr = 0, oZr = 0, oIb = 0, oRh = 0, oRhp = 0, oRg = 0, oRgp = 0, oQ = 0, oK = 0, oV = 0, oO = 0;
   TenAt atQ, atK, atV, atO; // q, kx, v, o in qa; cp_verify.cpp rejects unless qa's owner agrees
   struct ShD {
     u64 C = 0, rho = 0, nHD = 0, Om = 0;
@@ -196,7 +198,7 @@ struct AFork {
     case sWL:
       return 1 + cf.lgk + cf.lt + cf.ldh;
     case sWH:
-      return cf.lgk + cf.lt + cf.ldh;
+      return cf.lgk + cf.lt + cf.ldh + (cf.wd == 4 ? 1 : 0);
     default:
       return cf.lgk + cf.lt;
     }
@@ -233,8 +235,9 @@ struct AFork {
     } else
       lI = lt;
     NK = PR + T;
-    // Z, a row's sum of softmax weights, is at most NK 2^S; remainders mod 2 Z must fit three bytes.
-    if (cf.S < 1 || cf.S > 14 || cf.rx < 1 || cf.rx > 12 || lI + cf.S + 1 > 24) refuse("af-policy-softmax");
+    // Z, a row's sum of softmax weights, is at most NK 2^S; remainders mod 2 Z must fit wd bytes.
+    if (cf.wd != 3 && cf.wd != 4) refuse("af-policy-wd");
+    if (cf.S < 1 || cf.S > 14 || cf.rx < 1 || cf.rx > 12 || lI + cf.S + 1 > 8 * cf.wd) refuse("af-policy-softmax");
     Tt.clear();
     // Rounding is to nearest, ties to even: nearbyint under the default rounding mode.
     for (u64 u = 0;; u++) {
@@ -277,7 +280,9 @@ struct AFork {
     if (!(TS + Ty4 < P2)) refuse("af-no-wrap-N5");
     // N6: 2 TS CLAMP is for v, a clamp's output; 2 TS Ty2 for o, a rounded mean of values of v
     // (no clamp); 2 TS + 1 for WL's second key, which is 2 Z - 1 less the first key's remainder.
-    if (!(2 * TS * CLAMP + TS + 2 * TS * Ty2 + 2 * TS + 1 + 65536 * (Ty + 128) + 65536 < P2)) refuse("af-no-wrap-N6");
+    // With wd = 4 the keys of WL also subtract 2^24 times the fourth byte, which is below 256.
+    if (!(2 * TS * CLAMP + TS + 2 * TS * Ty2 + 2 * TS + 1 + 65536 * (Ty + 128) + 65536 + (cf.wd == 4 ? ((u128)1 << 32) : 0) < P2))
+      refuse("af-no-wrap-N6");
     if (!(((u128)1 << (16 - lI)) * 2 * NK < P2)) refuse("af-no-wrap-N9");
     // The expanded list. If sh has several values, a KR or KFD call's name ends in its sh.
     calls.clear();
@@ -385,7 +390,11 @@ struct AFork {
     featH = oIb + Lam * (u64)lI * cf.H;
     oRh = 0;
     oRhp = Lam * dq;
-    featO = 2 * Lam * dq; // ao has rh, rhp: third byte less 128 of remainder rem and 2 Z - 1 - rem
+    // ao has rh, rhp: third byte less 128 of remainder rem and 2 Z - 1 - rem; with wd = 4 then rg,
+    // rgp: their fourth bytes less 128.
+    oRg = 2 * Lam * dq;
+    oRgp = 3 * Lam * dq;
+    featO = (cf.wd == 4 ? 4 : 2) * Lam * dq;
     oQ = 0;
     oK = 2 * Lam * dq;
     oV = oK + 2 * Lam * dkv;

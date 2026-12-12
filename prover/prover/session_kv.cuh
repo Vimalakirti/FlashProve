@@ -248,7 +248,10 @@ inline int Prover::session_kv_close() {
     for (size_t r = k; r < J; r++) t.binding->put(r, batch.slot[r].part.seal.digest());
     t.b = std::make_unique<blk::Binder>(blk::LABEL_KV_SHARED_CHAIN, sf.kv_shared());
     const blk::LinPublic x = blk::bind_kv_shared(*t.b, sf, t.name, t.binding->root());
-    t.chn = std::make_unique<blk::ProverRounds>(*t.b, blk::Digest{}, sfile);
+    // Proof of work on the batch's GPU engine, as the weight table's chains do (prover/prover/isk.cuh).
+    blk::EngineGpu *engine = opening_of_the_batch->engine.get();
+    t.chn = std::make_unique<blk::ProverRounds>(*t.b, blk::Digest{}, sfile,
+                                                [engine](const blk::ChainPrefix &p, unsigned bits) { return engine->search_nonce(p, bits); });
     t.P = std::make_unique<blk::ProverContext>(x.codes, *t.chn, *opening_of_the_batch->engine, *batch.coins);
     blk::lin_shared_prove(*t.P, x, blk::TableTest::ONE_TIME, *t.index, std::move(t.begun), t.shared);
     blk::lin_shared_tests_prove(*t.P, x, t.shared);

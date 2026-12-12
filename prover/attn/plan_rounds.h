@@ -55,6 +55,8 @@ struct AttentionRounds {
   // index ib and the SCD's rounds, query rows padded to 2^lI); 0 means lt. value_r: the variables
   // of the value product's third sumcheck, over region R; 0 without region R.
   unsigned lI = 0, value_r = 0;
+  // Bytes of a division's remainder: 3, or 4 (four more scalars: RG, RGP, RG2, RGP2; format 11.3).
+  unsigned wd = 3;
   // Sessions (3.3.2): tie, the values that tie the chunk's own keys and values to its KV table (2
   // Lam; 0 without region R); tie_lk, the merge's rounds, the KV table's column bits lt + ldh.
   unsigned tie = 0, tie_lk = 0;
@@ -74,11 +76,11 @@ struct AttentionRounds {
   u64 rows = 0;
 };
 
-// The message "sums, index bits, remainders" is planned for AP::wd == 3 (three-byte division
-// remainders, prover/attn/plan.cuh); for wd == 4 prover/attn/front.cuh sends four more scalars.
+// The message "sums, index bits, remainders" has four more scalars with wd == 4 (four-byte division
+// remainders, prover/attn/plan.cuh; prover/attn/front.cuh sends them).
 // The parameter file has no line wd: APlan::decodeS() reads its line `S` as S + 32 (wd - 3); the
-// largest softmax weight is 2^S. cp_verify accepts three-byte remainders only: it rejects a line
-// `S` of 32 or more (rejection name `af-policy-wd`) and lt + S + 1 > 24 (`af-policy-softmax`).
+// largest softmax weight is 2^S. cp_verify takes both: it rejects a line `S` of 64 or more (rejection
+// name `af-policy-wd`) and lI + S + 1 > 8 wd (`af-policy-softmax`).
 //
 // An error event without a round of its own. The identity Z(h, i) = sum over j <= i of e(h, i, j)
 // (the denominator is the sum of the softmax weights, at every head and token position) is tested
@@ -127,7 +129,7 @@ inline void plan_attention_own(Plan &p, const std::string &where, const Attentio
     plan_psc(p, where + ", scores", attention_sc3(s.first, s.second));
   }
   const unsigned lI = x.lI ? x.lI : x.lt;
-  plan_scalars(p, "sums, index bits, remainders", where, 5 + (u64)lI + 2);
+  plan_scalars(p, "sums, index bits, remainders", where, 5 + (u64)lI + 2 + (x.wd == 4 ? 4 : 0));
   plan_psc(p, where + ", Z o", attention_sc3(x.e, x.pairs));
   plan_bat_sigma(p, where + ", numerator and denominator", 2);
   plan_scalars(p, "the value product's two sums", where, x.value_r ? 3 : 2);

@@ -170,7 +170,12 @@ one of 11.3.
   l the layer (l = g Lam + lam in layer group g); hk the key-value head. Column (i, ch) = i 2^ldh + ch:
   i the chunk's position (0 .. T - 1, absolute position p0 + i), ch the channel (dh = 2^ldh). An entry
   is the value as an integer (the limbs combined: c0 + 256 c1), in F. The table is a committed
-  table (`Index`) with the weight table's rate and random tail (`kv_sized`, blocks/frame/session_kv.h).
+  table (`Index`) with the weight table's rate (`kv_sized`, blocks/frame/session_kv.h). Its random
+  tail is sized to what is ever opened on it: a KV table is read by one test only, its shared chain's
+  one-time test at the session's close, which opens S.fold.columns columns; `kv_sized` finds the
+  least tail that hides them (upward from 0, since the tail lengthens the code) and checks it
+  (`hiding_positions` of the table's code at least the columns). The weight table's tail (65535 per
+  row at the small kits) is sized for 688,127 batches; a KV table needs a few hundred.
 - **Tie, per attention segment of layer group g (lP > 0 only).** After row 6's SC3 of Z o (so ziW,
   zcW are fixed), the segment sends 2 Lam values TIE_(x, lam), masked as other scalars:
   TIE_(x, lam) = sum over hk of eq(zgW, hk) X_(x, lam, hk)(ziW, zcW), X = kx or v. Claims (in the claim
@@ -192,6 +197,62 @@ one of 11.3.
   proof file, renamed) for k < J, and `session`, and checks them with `check_session`. A session's
   chunk k stands at place k of the weight table's binding tree too (`BatchOpening::put_at`).
 
+### 3.5 Y-lite: the routed experts in slot space (protocol, milestone 6; in progress)
+
+`exr 2` (3.1) shows, per request and MoE layer, the set S of experts that its tokens use. Y-lite
+shows only m = |S|. Notation: chunk k, MoE layer l (all layer groups together, LM of them), NE
+experts, lE = log2 NE; M the weight matrix with `exr` (the expert's index takes row bits only);
+Omega = M eq(psi*, .) LIN's vector at the shared point (blocks/iop/lin.h).
+
+- **P per chunk, not per session.** Section 4 first had one permutation per session. A permutation
+  fixed before the routing is known cannot place every chunk's experts in the first slots, so each
+  chunk k draws its own: P = P_(k,l), a permutation of 0 .. NE - 1 from the batch's generator, drawn
+  after the chunk's forward pass (which `session_kv_table` runs before the chunk's first chain), with
+  P(S) = {0 .. m - 1} in random order and the rest at random. P is stored in chunk k's own table (the
+  KV table, 3.3.2) as LM NE more rows: row (l, s) holds the indicator of P^-1(s) in columns 0 .. NE - 1.
+  So P is committed before any challenge of chunk k, and it is opened, as the keys and values are,
+  only through masked claims and the table's one test at the close.
+- **Slots in the request.** The NE plain scalars per MoE layer of `exr 2` stay, now indexed by slot s:
+  1 for s < m, 0 above. cp_verify requires this prefix form, so only m shows.
+- **The selector in slot space (first chain, layer sub-proof).** TSC(zt) shows sel(rt, e) for every
+  expert e, as before. The segment then shows sl'_s for every slot s (masked, as other scalars) and
+  proves sl' = P sl at a random point rho of lE coordinates: a masked sumcheck (PSC) over e of
+  P~(rho, e) sel(rt, e) with the claimed sum sum_s eq(rho, s) sl'_s. Its end values: P~(rho, e*), a
+  pending row on chunk k's table (rows (l, .) weighted eq(rho, .), column point e*: one more row per
+  MoE layer, as the tie's), and sel(rt, e*) = sum_e eq(e*, e) sel(rt, e), a linear claim on shown
+  values. The `exr 2` zero claims become sl'_s (1 - b_s) = 0 on slots.
+- **SCH and the row passes in slot space.** The tri panel's row s is sl'_s xx against the weights of
+  expert P^-1(s). The routed claims' expert factor becomes eq(s*, s) b_s, public in slot space, and
+  the claim is on M' = (P (x) I) M, the matrix with each routed block's experts in slot order. The
+  prover's row passes read the experts P^-1(s), s < m, only: W_c = g'^T M' costs what the used
+  experts cost. (The panel stays NE rows wide here, as in `exr 2`: compacting it to m rows changes
+  the plan from chunk to chunk and is left for later; its cost is small, section 7.)
+- **LIN with a permuted part (second chain).** LIN's (Dot) < g'_c, Omega' > = W_c at psi*, with
+  Omega' = (P (x) I) Omega, which no one commits. Split g' = g_D + sum_i a_i (x) b_i: g_D on the rows
+  that no permutation moves, and for each Tensor i on a routed block of layer l(i) its slot factor a_i
+  (over the lE expert bits) times the rest b_i. Then
+      < g'_c, Omega' > = < g_D, Omega > + sum_e sum_i phat_i(e) w_i(e),
+      phat_i(e) = sum_s a_i(s) P_(l(i))(s, e),   w_i(e) = < b_i, Omega_(l(i), e) >.
+  The prover shows Y = sum_e sum_i phat_i(e) w_i(e) through a PSC over the lE bits of e (summand
+  sum_i phat_i w_i; maps phat_i, w_i shown). (Dot) becomes linear: < g_D, Omega > + Y - W_c(psi*) = 0.
+  The PSC's end values give linear claims: w_i(e°) on Omega (public coefficients eq(e°, .) (x) b_i,
+  joined to LIN's claims on Omega) and phat_i(e°) on chunk k's table (rows (l(i), .) weighted a_i,
+  column point e°).
+- **P is orthogonal (second chain).** The SCH sum is sum_s (P sl)_s (P M)_s = sl^T P^T P M, and
+  LIN's tie uses (P (x) I) Omega, so soundness needs P^T P = I (a permutation is one; 0/1 entries are
+  not needed). Per MoE layer, at random a, b: sum_s P~(s, a) P~(s, b) = eq(a, b), by a PSC over the
+  lE bits of s, whose end values are two more claims on chunk k's table.
+- **When the claims on P are settled.** The rows of the first chain join chunk k's claims on its
+  table, as the ties do. The second chain's claims on P come after the table's first parts. So chunk
+  k's close work takes two chains: the second (weight LIN second with the permuted part, the
+  orthogonality PSC, and a further member of table k: LIN's first part on those claims) and a third
+  (LIN's second parts on the KV tables, for all members). Table k's binding tree gets one more
+  place per reading chunk for that further member.
+- **What shows.** m per chunk and MoE layer, and through the second chains nothing more: every
+  value that depends on P is masked. The weights read by a chunk's row passes are the used experts'
+  (timing).
+- **Not done yet.** All of the above; this section is the specification. Lean covers none of it.
+
 ### 3.4 Streaming
 
 - `cp_prove` takes a session's chunks as they come (spool or `/dev/shm`), proves chunk j while the
@@ -205,7 +266,8 @@ one of 11.3.
 
 - **Routing: hidden from the start (the user's choice).** Phase 1's public S is a stepping stone
   only. The plan to hide expert identity ("Y-lite"): a secret permutation P_l of the experts per
-  MoE layer, committed once per session before any chunk's challenges. Routing and argmax stay in
+  MoE layer and chunk, drawn after the chunk's forward pass and committed as rows of the chunk's
+  own KV table (section 3.5). Routing and argmax stay in
   expert space (so ties still go to the lowest expert number); each chunk proves with a small
   sumcheck over e that its slot-space selector is sl' = P sl, which leaves a deferred claim on P;
   S becomes a public set of *slots* S' (the first |S'| slots), so only the number of experts used
@@ -217,6 +279,33 @@ one of 11.3.
   protocol. The new protocol is checked by `cp_verify` (C++) and by tests, not by Lean.
 - **New format.** A new weight layout and a new proof file (a session); old commitments and proofs
   are unaffected, and the new mode is a separate commitment.
+
+### 4.1 Hiding: the KV tables (argued, not proved)
+
+A KV table holds a chunk's keys and values, which depend on the weights, so it must hide them as the
+weight table does. Below, every way in which a proof shows something of a KV table, and the
+condition that covers it. The conditions are the weight table's, checked by `kv_sized`
+(blocks/frame/session_kv.h) when a session's configuration is read, by cp_prove and cp_verify
+alike; the argument that these conditions hide is the weight table's (guide/weight-hiding.md),
+written for one table and one test. Nothing of it is in Lean, and nothing here has been tested for
+a leak: it is an argument by analogy, made explicit.
+
+| what a proof shows of KV table k | what hides it | checked |
+|---|---|---|
+| the root: a Merkle tree over the encoded columns, salted | the salts; the hash as a random oracle | as for the weight table (`IndexCpu`) |
+| the columns that the one-time test at the close opens (S.fold.columns of them) | each row's random tail: an RS codeword whose message ends in r uniform entries shows any r positions uniformly | `kv_sized`: the tail is the least r with hiding_positions(code) >= S.fold.columns; a KV table is read by no other test |
+| the OOD answers of its record | the pads: 3 answers' worth of entries in each row's message | `kv_sized`, "padding-entries": the row's message has room for the matrix's entries and the pads |
+| the chunks' claims on it (the ties, the merges of step 7b, in time the claims of Y-lite) | each claim's mask entry in the chunk's index-mask message, used once (3.3.2) | the masks are sized by `Send::mask_rows_for` (KvSized::lin) |
+| LIN's messages on it: W of each chunk that reads it, the folded row, Omega | their own random tails and mask rows (`lin_sized`), and the pads of their answers | `lin_sized`, and "padding-entries" in `kv_sized` |
+
+Two points that differ from the weight table. (1) The weight table's tail is sized for the batches of
+its whole life (688,127 at full size); a KV table lives for one session and one test, so its tail is
+sized for that test's columns alone, and no counter is needed: a KV table is never read again. (2) The
+random tail, pads, salts and masks of a KV table come from the batch's generator (`batch.coins`),
+as a batch's own random values do; they are never reused, since each chunk commits a new table.
+
+What stays visible, by design: the number of chunks and the shape of each table (L, G, T, dh: public
+anyway), and that table k was read by chunks k .. J - 1.
 
 ## 5. Plan, in order of risk and payoff
 
@@ -247,12 +336,23 @@ over a prefix, in prover, verifier and format alike.
 Not done, and what it takes:
 
 - **Phase 3, what is left.** With the line `lP` a session is one reply of up to 2^lP + T tokens
-  (the rows above). A KV table's code reuses the weight table's rate and random tail; its hiding
-  conditions are not yet argued, and its test is priced, not proved, in Lean. The KV tables'
-  commits and the close run on the CPU (25 s per chunk, 915 s for 3 tables on the small kit), the
-  first thing to speed up. One set of attention objects per chunk (`AGv`) holds GPU memory for
-  2^lP / T + 1 chunks. lI <= 16 and the rotary tables' tie in `cp_verify` (`rotaryServed`) up to
-  2^10 positions bound the session's length for now.
+  (the rows above). A KV table's random tail covers the columns of its one test (3.3.2); its hiding
+  argument: section 4.1. Its test is priced, not proved, in Lean. The KV tables' commits run on the
+  CPU (IndexCpu), now 0.3 s per chunk on the small kit; the close's KV shared chains grind their
+  proof of work on the batch's GPU engine, as the weight table's chains do (1.7 s for 3 tables;
+  before both changes 25 s per chunk and 915 s). One set of attention objects per chunk (`AGv`)
+  holds GPU memory for 2^lP / T + 1 chunks.
+- **Full size, 4,096 tokens.** At target_full_f2 (T = 1,024) a reply of 4,096 tokens needs lP = 12:
+  2^lP + T = 5,120 positions, lI = 13. Two limits stood in the way and are lifted: (1) the rotary
+  tables' tie check (`scales/tests/table_ties.py`) now covers 8,192 positions, positions from 1,024
+  on with floors of their own (the least distance from a tie 7.08e-8 and a margin of 99 units in the
+  last place at theta0 10,000, against 2.0e-6 and 1.0e5 below 1,024; no entry changes if every
+  library result moves by 1 or 16 units, one entry changes at 1,024 units), and `rotaryServed`
+  takes lI <= 13 in a session; (2) lI + S + 1 <= 24 fails at S 12, lI 13 (26): the 4-byte division
+  remainder (wd = 4, the line S as S + 32), which the prover had, is now in `cp_verify`
+  (vf_attention_shape.h, vf_attention_check.h; format 11.3), the parameter reader, `policy_tables.py`
+  and `integer_model`; `three-bytes` in the standard form admits wd = 4 in a session. lI <= 16
+  bounds a session at 2^16 positions.
 - **Hiding the experts (section 4, Y-lite).** `exr 2` shows S, the set of experts that each
   request's tokens use per MoE layer, to every holder of the proof.
 - **The SCH stack sumcheck still runs over all NE experts** in `exr 2`: the entries off S are zero

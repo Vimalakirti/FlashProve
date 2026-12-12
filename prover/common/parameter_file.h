@@ -335,7 +335,7 @@ inline std::string limit_missed(const Parameters &p) {
       {"lmbA", 5, 21, "forest-planes"},
       {"NAs", 1, 64, "shape-request-matrix-A"},
       {"lB", 0, lt - 2, "af-shape-tiles"},
-      {"S", 1, 14, "af-policy-softmax"},
+      {"S", 1, 46, "af-policy-softmax"},  // S + 32 (wd - 3): the softmax exponent and the remainder's bytes
       {"rx", 1, 12, "af-policy-softmax"},
       {"lmS", 1, 24, "af-shape-lmS"},
       {"kFD", 8, 16, "af-policy-kF"},
@@ -420,7 +420,10 @@ inline std::string limit_missed(const Parameters &p) {
        "a file must have at least one callA line"},
       {power_of_two(G) && H % G == 0, "af-shape-heads", "G", "G must be a power of two that divides H"},
       {la - lt <= log2_up(dh), "af-shape-la", "la", "la - lt must be at most log2 dh"},
-      {lt + v("S") + 1 <= 24, "af-policy-softmax", "S", "lt + S must be at most 23"},
+      {v("S") % 32 >= 1 && v("S") % 32 <= 14 &&
+           (u64)(p.has("lP") ? log2_up(((u64)1 << v("lP")) + ((u64)1 << lt)) : lt) + v("S") % 32 + 1 <= 8 * (3 + v("S") / 32),
+       "af-policy-softmax", "S",
+       "S + 32 (wd - 3) with S from 1 to 14 and wd 3 or 4; lI + S must be at most 8 wd - 1 (lI: lt, or with the line lP log2 of 2^lP + T rounded up)"},
       {v("lmS") <= log2_up(G) + lt + v("lB"), "af-shape-lmS", "lmS",
        "lmS must be at most log2 G + lt + lB"},
       {ll + log2_up(f) + lt >= 9 && (!experts || ll - 1 + log2_up(fe) + lt >= 9), "shape-product-layer", "lt",

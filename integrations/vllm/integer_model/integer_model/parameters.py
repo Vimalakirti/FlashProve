@@ -143,6 +143,7 @@ class Parameters:
     cs: int  # scale exponent of the rotary tables
     theta0: int  # base of the rotary tables
     expS: int  # scale exponent of the softmax table
+    wd: int  # bytes of a division's remainder in the proof: 3, or 4 (the line S holds S + 32 (wd - 3))
     rx: int  # step exponent of the softmax table
     eg: int  # key step exponent of the SiLU table
     smax: int  # bound of the SiLU table
@@ -256,7 +257,8 @@ class Parameters:
                 V=line("V"),
                 cs=line("cs"),
                 theta0=long_line("theta0"),
-                expS=line("S"),
+                expS=line("S") % 32,
+                wd=3 + line("S") // 32,
                 rx=line("rx"),
                 eg=line("eg", 8),
                 smax=line("smax", 4095),
@@ -327,8 +329,11 @@ class Parameters:
         require(self.cs == 12, "cs must be 12")
         require(self.theta0 in (10_000, 500_000), "theta0 must be 10,000 or 500,000")
         require(
-            1 <= self.expS <= 14 and self.T << (self.expS + 1) <= 1 << 24,
-            "S must be in 1 .. 14, and lt + S + 1 must be at most 24",
+            self.wd in (3, 4)
+            and 1 <= self.expS <= 14
+            and self.rotary_positions << (self.expS + 1) <= 1 << (8 * self.wd),
+            "S must be in 1 .. 14 (plus 32 for a 4-byte remainder), and lI + S + 1 must be at most "
+            "8 wd (lI = lt, or for a session log2 of 2^lP + T rounded up)",
         )
         require(1 <= self.rx <= 12, "rx must be in 1 .. 12")
         require(4 <= self.eg <= 8, "eg must be in 4 .. 7 or be omitted")

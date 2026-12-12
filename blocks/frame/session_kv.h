@@ -82,8 +82,11 @@ struct KvSized {
   std::string refused;
 };
 
-// A KV table's code has the rate of the weight table's code and its random tail; 2^v rows, v at
-// most the weight table's.
+// A KV table's code has the rate of the weight table's code; 2^v rows, v at most the weight table's.
+// Its random tail hides the columns that are ever opened on it: a KV table is read by one test only,
+// its shared chain's (one-time, at the session's close), which opens S.fold.columns columns. The tail
+// is sized to that number, found upward from 0 (more random coordinates lengthen the code, and the
+// number of columns follows the code's rate and distances), and checked at the end.
 inline KvSized kv_sized(const Sized &z, const KvMatrix &m) {
   KvSized k;
   k.m = m, k.codes = z.proof_codes;
@@ -92,15 +95,7 @@ inline KvSized kv_sized(const Sized &z, const KvMatrix &m) {
   const Parameters &par = z.par;
   if (!m.rows || !m.claims || m.k_col < 1 || m.k_col > 40) return k.refused = "keys and values: the matrix has no rows, no claims, or no or too many columns", k;
   const unsigned v = std::min(par.table_rows_log, m.k_col - 1), k_lo = m.k_col - v;
-  TableSize &T = k.table;
-  T.code.name = "keys and values";
-  T.code.ell = (m.rows << k_lo) + (u64)E_DEGREE * par.answers;
-  T.code.r = par.table_random;
   const unsigned rate_bits = par.table_log_n - ceil_log2(par.table_data + par.table_random);
-  T.code.log_n = ceil_log2(T.code.ell + T.code.r) + rate_bits;
-  T.v = v, T.answers = par.answers;
-  if (T.code.log_n > 32 || T.code.dim(s) > T.code.n()) return k.refused = "keys and values: data and random coordinates exceed the code's length", k;
-  if (!size_session_table(s, T, par.slots, T.v + k_lo)) return k.refused = "keys and values: no distance holds the fold point's round at the target", k;
   LinLines L;
   L.k_lo = k_lo, L.matrix_rows = m.rows;
   L.folded = par.folded, L.omega = par.omega, L.own = par.own;
@@ -108,8 +103,41 @@ inline KvSized kv_sized(const Sized &z, const KvMatrix &m) {
   const u64 most = std::max(m.claims, m.prefix_claims);
   L.input_mask_rows = Send::mask_rows_for(most + (most > 1 ? batt_masks(m.k_col) : 0), (size_t)1 << par.own.mask_log_ell, par.answers);
   if (!L.input_mask_rows) return k.refused = "keys and values: no number of mask rows holds the entries of a chunk's claims", k;
-  k.lin = lin_sized(s, L, T, k.codes);
-  if (!k.lin.refused.empty()) return k.refused = "keys and values: " + k.lin.refused, k;
+  u64 tail = 0;
+  for (int turn = 0;; ++turn) {
+    if (turn == 16) return k.refused = "keys and values: no random tail covers the columns that the table's test opens", k;
+    TableSize &T = k.table;
+    T = TableSize{};
+    T.code.name = "keys and values";
+    T.code.ell = (m.rows << k_lo) + (u64)E_DEGREE * par.answers;
+    T.code.r = tail;
+    T.code.log_n = ceil_log2(T.code.ell + T.code.r) + rate_bits;
+    T.v = v, T.answers = par.answers;
+    if (T.code.log_n > 32 || T.code.dim(s) > T.code.n()) return k.refused = "keys and values: data and random coordinates exceed the code's length", k;
+    if (!size_session_table(s, T, par.slots, T.v + k_lo)) return k.refused = "keys and values: no distance holds the fold point's round at the target", k;
+    KvSized x = k;
+    x.lin = lin_sized(s, L, T, x.codes);
+    if (!x.lin.refused.empty()) return k.refused = "keys and values: " + x.lin.refused, k;
+    const u64 need = x.lin.S.fold.columns;
+    if (hiding_positions(x.lin.S.fold.index.code) >= need) {
+      k.lin = x.lin, k.codes = x.codes;
+      break;
+    }
+    tail = std::max(tail + 1, tail_for(s, need));
+  }
+  const TableSize &T = k.table;
+  // The weight table's conditions on pads (blocks/frame/hiding_conditions.h, "padding-entries"),
+  // for a KV table: a row has room for the matrix's entries and the pads of its OOD answers; the
+  // folded row's, Omega's and W's messages have room for their entries and their answers' pads.
+  {
+    const LinShape &S = k.lin.S;
+    const u64 answers = par.answers, in_a_row = T.code.ell + T.code.r;
+    const u64 room_u = (u64)S.fold.u.main_rows * k.codes.base[S.fold.u.code].ell, room_omega = (u64)S.omega.main_rows * k.codes.base[S.omega.code].ell;
+    const u64 room_w = (u64)S.w.main_rows * k.codes.base[S.w.code].ell, columns = (u64)1 << S.k_col();
+    if (T.code.ell < (S.matrix_rows << S.k_lo) + 3 * answers || room_u < in_a_row + answers || room_omega < S.matrix_rows + answers ||
+        room_w < columns + (S.w.mask_rows ? 0 : answers))
+      return k.refused = "keys and values: padding-entries: a message has no room for its entries and its answers' pads", k;
+  }
   k.tree.name = "keys and values", k.tree.log_n = T.code.log_n, k.tree.leaf_bytes = ((u64)s.f_bytes) << T.v;
   return k;
 }

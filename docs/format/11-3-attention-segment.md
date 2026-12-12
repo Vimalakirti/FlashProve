@@ -95,7 +95,7 @@ placed.
 |---|---|---|---|---|
 | 0 | `M0` .. `M`(NAs - 1) | the parts of as: five cells for each score | 2^lmS each | kAs / NAs each |
 | 0 | `M`(NAs) | ah: each row's maximum and denominator, four cells each, and the lt bits of its index | 2^lmh | fillH / 2^(lmh - lt) |
-| 0 | `M`(NAs + 1) | ao: the two remainders of each division | 2^lmo | fillO / 2^(lmo - lt) |
+| 0 | `M`(NAs + 1) | ao: the two remainders of each division (rh, rhp; with wd = 4 also rg, rgp) | 2^lmo | fillO / 2^(lmo - lt) |
 | 0 | `M`(NAs + 2) | bA: the multiplicities of the segment's lookup, as 32 planes of bits | 2^lmbA | kbA |
 | 1 | `U3` | partial evaluations of the five matrices as, ah, ao, bA and qa | one row of nW elements of E | |
 | 2 | `ZZ` | the two digits of every combination of the smallness test | tau rows of 2 mz elements of F | |
@@ -584,6 +584,7 @@ hidden value sent alone (11.1). The last column says what an honest prover's hid
 | 5 | ACC, ZO, ZC, RH, RHP | alone | ACC, ZO, RH and RHP are acc, Zd o, rh and rhp at (zgW, ziW, zcW); ZC is Zd at (zgW, ziW). Each is summed over the pieces of `WL` with the weights wpW_b |
 | 5 | IB_0, .., IB_(lt - 1) | alone | ibit_k at (zgX, ziX), summed over the pieces of `IX` with the weights wpX_b |
 | 5 | RH2, RHP2 | alone | rh, rhp at (zgH, ziH, zcH), summed over the pieces of `WH` with the weights wpH_b |
+| 5 | wd = 4 only: RG, RGP after RHP; RG2, RGP2 after RHP2 | alone | rg, rgp (the fourth bytes less 128 of rem and 2 Z - 1 - rem) at WL's point and at WH's, as RH, RHP and RH2, RHP2. WH's point is then (zsH, zgH, ziH, zcH): it has one coordinate more, first |
 | 5 | the scalars of SE | sumcheck [3, .. \| 2 \| 2 NP] | end values AE_(SE,b), BE_(SE,b) |
 | 7 | CL0, CL1 | alone | the sums of VM and of VD |
 | 7 | the scalars of VM | sumcheck | end values AE_(VM,b), BE_(VM,b) |
@@ -758,6 +759,9 @@ expanded list; within it for the unit u with `FM`, then the unit with `FD`:
    HA + a)) = 0
 5. [RH2] - the sum over b of wpH_b OG(zgH; hk -> XL(tO; rh; lam, hk HA + a; zcH)) = 0
 6. [RHP2] - the sum over b of wpH_b OG(zgH; hk -> XL(tO; rhp; lam, hk HA + a; zcH)) = 0
+
+   With wd = 4: [RG] and [RGP] after claim 3, and [RG2] and [RGP2] after claim 6, of the same form
+   on the planes rg and rgp (4 claims more).
 7. LEFT(SE)
 8. for b = 0, .., NP - 1, two claims, in this order:
    - [AE_(SE,b)] - OG(rgE; hk -> LV(hE; Zd; lam, hk HA + a)) = 0
@@ -788,9 +792,11 @@ hidden values:
       tw0 = REM - 65536 ([RH] + 128 LWW)
       tw1 = 2 [ZC] - LWW - REM - 65536 ([RHP] + 128 LWW)
       tWL = (1 - zsl) tw0 + zsl tw1
+      (wd = 4: tw0 also less 2^24 ([RG] + 128 LWW), tw1 less 2^24 ([RGP] + 128 LWW))
       tIX = 2^(16 - lt) (LWX id(ziX) - the sum over k < lt of 2^k [IB_k])
 
-- c of kind `WH`:  KF_c = ([RH2] + 128 LWH) + 2^20 ([RHP2] + 128 LWH)
+- c of kind `WH`:  KF_c = ([RH2] + 128 LWH) + 2^20 ([RHP2] + 128 LWH); with wd = 4 that times
+  (1 - zsH), plus zsH (([RG2] + 128 LWH) + 2^20 ([RGP2] + 128 LWH))
 
 The key forms of `KR`, `R16` and `WH` have no term for the padding, because their padding key is 0.
 
@@ -994,7 +1000,7 @@ committed cell (twice the range 2^17 of the smallness test's combinations); Ty2 
 | `policy-call-list-A` | there are from 1 to 12 lines `callA`; every kind is `KR`, `KFD`, `R16` or `WH`; no two lines have the same name; every further word is one of `RM`, `RD`, `FM`, `FD`, `WL`, `WH`, `IX`; and, for every group, the expanded list has at most 12 calls |
 | `af-shape-heads` | G is a power of two |
 | `shape-request-matrix-A` | lt <= lmh <= 24; lt <= lmo <= 24; lmbA <= 24; lmS <= 24; 1 <= NAs <= 64 |
-| `af-policy-wd` | Sx < 32 |
+| `af-policy-wd` | Sx < 64 (wd = 3 + Sx / 32 bytes of a division's remainder, S = Sx mod 32) |
 | `af-shape-tiles` | 2 <= lt <= 16 and 0 <= lB <= lt - 2 |
 | `af-shape-heads` | H >= 1 and G divides H |
 | `af-shape-sh` | the group has exactly Lam shifts (in `cp_verify` this cannot fail: the program takes exactly Lam words of the scale file for a group) |

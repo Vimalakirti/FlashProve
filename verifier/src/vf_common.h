@@ -702,8 +702,10 @@ static bool policyNamedRead(const char *text, PolicyNamed &p) {
   }
   return p.given = true;
 }
-static constexpr bool rotaryServed(u64 theta0, u64 dh, u64 lt) {
-  return (theta0 == 10000 || theta0 == 500000) && dh <= 128 && lt <= 10;
+// li: log2 of the positions that the rotary tables cover: lt, or a session's lI (2^lI >= 2^lP + T).
+// scales/tests/table_ties.py looks at every entry up to 8,192 positions.
+static constexpr bool rotaryServed(u64 theta0, u64 dh, u64 li) {
+  return (theta0 == 10000 || theta0 == 500000) && dh <= 128 && li <= 13;
 }
 static string servedForm(const Served &s) {
   const std::pair<bool, const char *> clause[] = {{s.experts, "routed-experts"},

@@ -47,9 +47,11 @@ Port zkMoE's ideas into FlashProve:
 | M5b: prover commits a KV table per chunk; chunk and session files; `cp_verify` session mode | d90e7b94 | done |
 | M5c-2: p0 > 0 (prefix keys and values from KV tables, merges, tie claim, RoPE at p0, `trope` over 2^lI) | this branch, after d90e7b94 | done; 3-chunk session YES, tamper tests refused |
 | Forward pass of the model with prefix KV kept on the GPU (`AOutput` in `prover/attn/output.cuh` has lP = 0) | with M5c-2 | done (`AOutput::run_prefix`); checked against `integer_model` with a session's lines: `prover/tests/session_requests.py` |
-| Y-lite expert hiding; SCH sumcheck compacted to the used experts | | not started |
-| Hiding argument for the new tables (document it) | | not started |
-| Full size 4096: rotary tie check beyond 2^10 (`scales/tests/table_ties.py`, `rotaryServed` in `vf_common.h`); 4-byte softmax remainder in the verifier (wd = 4) | | not started |
+| Y-lite expert hiding; SCH sumcheck compacted to the used experts | | protocol written (design doc 3.5); code not started |
+| Hiding argument for the new tables (document it) | this branch | done as an argument, not a proof: design doc 4.1 |
+| Full size 4096: rotary tie check beyond 2^10 (`scales/tests/table_ties.py`, `rotaryServed` in `vf_common.h`); 4-byte softmax remainder (wd = 4, line S = S + 32(wd - 3)) | this branch | done; kit `prover/examples/target_small_f2_exr2_lp8_w4`: 3-chunk session YES. Positions 1024-8191 have weaker floors (design doc 6) |
+| KV tail sized to the opened columns; GPU nonce search for KV shared chains | this branch | done; close 945 s -> 1.5-2.9 s after the last chunk (lp8, A100) |
+| A/B evidence harness `prover/tests/bench_sessions.sh`, results doc | | in progress |
 
 ## M5c-1 WIP: what is done and what is left
 

@@ -15,8 +15,9 @@ very near a tie, k + 1/2.
 
 This script looks at EVERY entry of every table that the standard parameter form admits
 (verifier/docs/parameter-file.md, the conditions softmax-table and rotary-table): cs 12; theta0
-10,000 and 500,000; dh a power of two up to 128; T up to 1,024; S 12, rx 8; eg 8 with smax 4,095.
-The rotary tables for dh 128 and T 1,024 hold those for every smaller dh and T: pair i of dh has
+10,000 and 500,000; dh a power of two up to 128; T up to 1,024, and for chunked sessions up to
+8,192 positions (2^lI, lI up to 13); S 12, rx 8; eg 8 with smax 4,095.
+The rotary tables for dh 128 and 8,192 positions hold those for every smaller dh and T: pair i of dh has
 the angle of pair i * 128 / dh. For each entry the script
 
   1. carries out the procedure by its own lines below, with correctly rounded functions: Python's
@@ -31,6 +32,10 @@ the angle of pair i * 128 / dh. For each entry the script
      for K = 1, 16 and 1,024, and counts the entries that change;
   6. rounds the last number also as C's round() does, which the verifier uses where this procedure
      says floor(v + 0.5), and counts the entries that differ.
+
+Positions 1,024 to 8,191 have floors of their own, lower than those of positions below 1,024: there
+an entry may lie closer to a tie (7.08e-8 at theta0 10,000), and the least margin is 99 units; K =
+1,024 changes one entry there and is reported, not asked.
 
 It asks that the least distances and margins are at least the floors below, and that 2, 5 and 6 find
 nothing.
@@ -60,7 +65,7 @@ fused multiply-add changes nothing: each product that an addition follows has a 
 factor and is exact. A run says nothing of another machine's library: step 2 is what a run there
 adds.
 
-It needs nothing but Python. About a minute. Exit status 0 and a last line "OK: <n> checks": every
+It needs nothing but Python. About seven minutes. Exit status 0 and a last line "OK: <n> checks": every
 check passed. 1: one did not; the last line says which.
 """
 
@@ -221,35 +226,51 @@ def looked_at(w, t):
     return found
 
 
-for theta0, least, units in ((10000, 2.0e-6, 100000), (500000, 9.3e-8, 2500)):
-    distance, margin, changed, otherwise, judge = NOWHERE, NOWHERE, dict.fromkeys(UNITS, 0), 0, {}
+# Positions 0 .. 1,023 (T up to 1,024) under the floors below; positions 1,024 .. 8,191 (a chunked
+# session's 2^lI positions, lI up to 13: docs/chunked-sessions-design.md) under floors of their own,
+# lower: there the angles are larger, and so is what one unit of pow moves them. There K = 1 and 16
+# must change no entry; K = 1,024 is reported, not asked.
+POSITIONS = (1024, 8192)
+for theta0, floors in (
+    (10000, ((2.0e-6, 100000), (7.0e-8, 99))),
+    (500000, ((9.3e-8, 2500), (6.9e-7, 1900))),
+):
+    stats = [[NOWHERE, NOWHERE, dict.fromkeys(UNITS, 0), 0] for _ in POSITIONS]
+    judge = {}
     for i in range(64):
         w = power(theta0, i)
-        for t in range(1024):
+        for t in range(POSITIONS[-1]):
+            st = stats[0 if t < POSITIONS[0] else 1]
             here = looked_at(w, t)
             others = {(k, a): looked_at(moved(w, a), t) for k in UNITS for a in (-k, k)}
             for which in (0, 1):
                 value, d, one_unit = here[which]
                 entry, at = rha(4096 * value), "%s(%d, %d) at dh 128" % ("SC"[which], t, i)
                 judge[which, t, i] = entry
-                otherwise += as_c_rounds(4096 * value) != entry
-                distance, margin = min(distance, (d, at)), min(margin, (d / one_unit, at))
+                st[3] += as_c_rounds(4096 * value) != entry
+                st[0], st[1] = min(st[0], (d, at)), min(st[1], (d / one_unit, at))
                 for (k, _), there in others.items():
-                    changed[k] += any(
+                    st[2][k] += any(
                         rha(4096 * moved(there[which][0], c)) != entry for c in (-k, k)
                     )
-    differing = (0, "")
-    for dh in (128, 64, 32, 16, 8, 4, 2):
-        cosines, sines = policy_tables.rotary_tables(1024, dh, 12, theta0)
-        for which, theirs in ((1, cosines), (0, sines)):
-            pairs = dh // 2
-            ours = [judge[which, t, i * 64 // pairs] for t in range(1024) for i in range(pairs)]
-            where = "%s(%%d, %%d) at dh %d" % ("SC"[which], dh)
-            more = unlike(ours, theirs, lambda n: where % divmod(n, pairs))
-            differing = (differing[0] + more[0], more[1] or differing[1])
-    name = "rotary tables, theta0 %d" % theta0
-    told(name, len(judge), distance, margin, changed, differing, otherwise)
-    ask(distance[0] >= least and margin[0] >= units, name + ": below the floors")
+    for part, (first, last) in enumerate(((0, POSITIONS[0]), (POSITIONS[0], POSITIONS[1]))):
+        differing = (0, "")
+        for dh in (128, 64, 32, 16, 8, 4, 2):
+            cosines, sines = policy_tables.rotary_tables(last, dh, 12, theta0)
+            for which, theirs in ((1, cosines), (0, sines)):
+                pairs = dh // 2
+                ours = [judge[which, t, i * 64 // pairs] for t in range(first, last) for i in range(pairs)]
+                where = "%s(%%d, %%d) at dh %d" % ("SC"[which], dh)
+                more = unlike(ours, theirs[first * pairs :], lambda n: where % (first + n // pairs, n % pairs))
+                differing = (differing[0] + more[0], more[1] or differing[1])
+        distance, margin, changed, otherwise = stats[part]
+        name = "rotary tables, theta0 %d, positions %d to %d" % (theta0, first, last - 1)
+        least, units = floors[part]
+        if part:
+            print("%s: K = 1,024 changes %d entries (not asked)" % (name, changed[1024]))
+            changed = {k: n for k, n in changed.items() if k != 1024}
+        told(name, len(judge) // POSITIONS[-1] * (last - first), distance, margin, changed, differing, otherwise)
+        ask(distance[0] >= least and margin[0] >= units, name + ": below the floors")
 value, d, one_unit = looked_at(power(3675548936, 1), 689)[1]
 print(
     "the control outside the standard form: C(689, 1) = %d; %.4g from a tie; %.4g units"

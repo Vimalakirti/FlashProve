@@ -174,7 +174,7 @@ The *score matrix* of a head is handled in square tiles. The *softmax table* is 
 | line | meaning | allowed values |
 |---|---|---|
 | `lB` | log2 of the side of a tile | 0 to lt - 2 (`af-shape-tiles`) |
-| `S` | the largest softmax weight is 2^S | 1 to 14 with lt + S + 1 at most 24 (`af-policy-softmax`; 32 or more: `af-policy-wd`, which is tested first); the standard form allows 12 alone |
+| `S` | S + 32 (wd - 3): the largest softmax weight is 2^S; wd, 3 or 4, the bytes of a division's remainder | S 1 to 14 with lI + S + 1 at most 8 wd (`af-policy-softmax`; lI = lt without a line `lP`); 64 or more: `af-policy-wd`, which is tested first; the standard form allows S 12 alone, with wd 4 only in a chunked session |
 | `rx` | the table holds round(2^S exp(-u / 2^rx)) for u = 0, 1, .. until the value is 0 | 1 to 12 (`af-policy-softmax`) |
 | `kFM` | cp_verify does not read it | none in cp_verify. cp_commit and cp_prove: at most 30 (`prover-only-kFM`); cp_prove's plan of attention has a further test on it (`build()` in `prover/attn/plan.cuh`) |
 | `kFD` | log2 of the rows of the lookup table that contains the softmax table | 8 to 16, with a further bound from the table's length (`af-policy-kF`) |
@@ -309,12 +309,12 @@ The stage request tests these eighteen. Read the names as labels only.
 | `prompt-source` | the input is the embedding of your tokens | `toksrc 1` |
 | `placement-table` | the placement of the arrays comes from a layout file | the config folder holds the name `layout.txt` (`verifier/src/vf_input_files.h`); a name that is there and cannot be read ends the call with the line `input-unreadable-layout: layout.txt cannot be read: ..` and status 2: that is no verdict |
 | `table-digests` | the file states the four tables' digests | the digests' 32 lines |
-| `three-bytes` | the remainder of the division in attention has three bytes | `S` below 32 |
+| `three-bytes` | the remainder of the division in attention has three bytes, or four in a chunked session (a line `lP`) | `S` below 32, or below 64 with `lP` |
 | `ring-degree` | rows of the committed weight matrix are counted in blocks of 2,048 (there is no ring; the name is a label) | `D 2048` |
 | `one-shift` | all layers of a block of layers have the same attention shift, which turns a score's distance from the largest score of its row into an index of the softmax table | sh of each layer in `KL.bin` |
 | `one-placement` | `qa` and the residual stream are laid in the same way in all blocks of layers: the same oracle message, sizes and blocks, block by block in every number | the layout file |
 | `softmax-table` | scale 2^12, step 2^-8 | `S 12`, `rx 8` |
-| `rotary-table` | base 10000 or 500000, a head of at most 128 dimensions, a window of at most 2^10 tokens | `theta0_lo`, `theta0_hi` 0, `dh`, `lt` |
+| `rotary-table` | base 10000 or 500000, a head of at most 128 dimensions, tables of at most 2^10 positions, or 2^13 in a chunked session (2^lI, lI = ceil(log2(2^lP + T))) | `theta0_lo`, `theta0_hi` 0, `dh`, `lt`, `lP` |
 | `norm-shifts` | K <= M for both norms of every layer and KF <= MF. A norm's output is at most about 2^(M + 1 - K) in size, and from K = M + 3 on it is 0 for every input, so that the layer adds nothing whatever its weights are | `KL.bin`; `MF`, `KF` |
 | `two-codes` | the folded row and Omega lie under two codes, in a batch's test on the committed table and in the key's one-time test. Under one code the programs run that test without the step that splits a row between two groups. No proof of this project covers that form. No attack on it is known, and none has been searched for | `group folded` and `group omega` differ in code length or message length, and so do `group once-folded` and `group once-omega` |
 | `next-token` | asked only under `-next-token`: the proof is about y and about no token of the request | r = T - 1, e = T |
@@ -325,7 +325,7 @@ Several names are printed with words in parentheses behind them, which say the s
 
 The stages key and leaf ask `two-codes`. Two more names can be printed as missed. `id-named` is the whole call's own: it must name the ID. `no-proof-of-work` is the call's own too: it had `-no-proof-of-work`, and some round meets the file's target only with its work counted.
 
-- No run can fail `prompt-source` or `three-bytes`: `toksrc 0` is refused with `statement-required` and a wider remainder with `af-policy-wd` before the conditions are tested. They stay in the list all the same. Nor can a checking call fail `placement-table`: without `layout.txt` every checking call ends `NO: plan-layout`.
+- No run can fail `prompt-source`: `toksrc 0` is refused with `statement-required` before the conditions are tested. A remainder wider than four bytes is refused with `af-policy-wd`; one of four bytes (`S` from 32 to 63: S + 32 (wd - 3)) is checked, and fails `three-bytes` outside a chunked session. They stay in the list all the same. Nor can a checking call fail `placement-table`: without `layout.txt` every checking call ends `NO: plan-layout`.
 - A planning call has neither `-next-token` nor `-policy` and never names the last three.
 - `softmax-table` and `rotary-table` guard against differences between floating-point libraries: the program builds the two tables with `exp`, `pow`, `cos`, `sin` of the C library. The conditions are meant to allow only values at which every entry is far from a rounding tie, so that every faithfully rounding library gives the same table. **This is computed, not proved:** by a test in this repository (`scales/tests/table_ties.py`; the row `scales.table_ties` in SUITE.md), for the values that the two conditions allow, no entry changes if all results of the platform's library are moved by 1, 16 or 1,024 units in the last place, given binary64 arithmetic in the stated order. That no smaller error changes an entry is argued in that test and not run; it does not cover 80-bit intermediate results, under which some entries differ.
 - `one-shift` limits acceptance to shapes in which each `callA` line gives one lookup call in a block of layers.

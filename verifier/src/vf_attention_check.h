@@ -254,7 +254,8 @@ struct AttentionSubProof {
           }
     }
     const size_t lI = (size_t)A.lI, rR = c.lP ? 1 : 0;
-    msg += 7 + lI + sc3Slots(nvE(), NP);
+    const size_t w4 = c.wd == 4 ? 1 : 0;
+    msg += 7 + 4 * w4 + lI + sc3Slots(nvE(), NP);
     msg += 2 + rR + sc3Slots(nvVM(), NP) + sc3Slots(nvVD(), NP) + (rR ? sc3Slots(nvVR(), NP) : 0);
     msg += NP + sc3Slots(nvF(), NP) + sumcheckSlotsDegrees(scdDegrees(), Lam + NP * lI, (int)lI + 1) +
            sc3Slots(nvH(), NP);
@@ -268,7 +269,7 @@ struct AttentionSubProof {
       // The terms in order: claims 1, 2 (the lookup's); 3 to 5; A-J, the join of the keys to the
       // lookup; 6; 7 and 8; 9 (3 claims); one claim for each of the nKFp + 5 SC3s; one for the SCD.
       // With region R: a third value product (its row and 2 NP end values), lI index bits.
-      nLin = forestLins(fs) + 3 * nKRp + (6 * nKFp + 2 * sumNp) + (5 + lI + 2 * NP) + 1 + (1 + 4 * NP + 2 * NP * rR) +
+      nLin = forestLins(fs) + 3 * nKRp + (6 * nKFp + 2 * sumNp) + (5 + 4 * w4 + lI + 2 * NP) + 1 + (1 + 4 * NP + 2 * NP * rR) +
              (4 * NP + Lam + NP * lI) + 3 + (nKFp + 5 + rR + 1) + (rR ? 2 * Lam + 1 : 0);
       if (seam.tl.NM != c.NAs + 4) refuse("internal-a-claim-count");
       // lins() takes the number of reads. A table in U3 with a vector of length L on a matrix of m
@@ -281,6 +282,7 @@ struct AttentionSubProof {
     }
     own.lt = (unsigned)lt, own.lgk = (unsigned)c.lgk, own.pairs = (unsigned)NP, own.Lam = (unsigned)Lam;
     own.lI = (unsigned)lI, own.value_r = rR ? (unsigned)nvVR() : 0;
+    own.wd = (unsigned)c.wd;
     own.plane_messages = (unsigned)nKRp;
     own.e = (unsigned)nvE(), own.value_m = (unsigned)nvVM(), own.value_d = (unsigned)nvVD(),
     own.attained = (unsigned)nvF();
@@ -531,10 +533,14 @@ struct AttentionSubProof {
     const vector<Ex> ZW = inner(*cWL, sWL), ZX = inner(*cIX, sIX), ZH = inner(*cW, sWH);
     const Ex zsl = ZW[0];
     const Ex *zgW = ZW.data() + 1, *ziW = zgW + lgk, *zcW = ziW + lt, *zgX = ZX.data(), *ziX = zgX + lgk;
-    // IB_k, RH2, RHP2: docs/format/11-3-attention-segment.md, "The scalars by name", row 5.
-    const Ex *zgH = ZH.data(), *ziH = zgH + lgk, *zcH = ziH + lt;
-    const u32 s5 = send(5), sIB = send((size_t)lI), s5h = send(2);
-    const u32 sACC = s5, sZO = s5 + 1, sZC = s5 + 2, sRH = s5 + 3, sRHP = s5 + 4;
+    // IB_k, RH2, RHP2: docs/format/11-3-attention-segment.md, "The scalars by name", row 5. With
+    // wd = 4 also RG, RGP (fourth bytes at WL's point) and RG2, RGP2 (at WH's); WH's point then
+    // begins with zsH, which picks the third bytes (0) or the fourth (1).
+    const bool w4 = cf.wd == 4;
+    const Ex zsH = w4 ? ZH[0] : eZ();
+    const Ex *zgH = ZH.data() + (w4 ? 1 : 0), *ziH = zgH + lgk, *zcH = ziH + lt;
+    const u32 s5 = send(w4 ? 7 : 5), sIB = send((size_t)lI), s5h = send(w4 ? 4 : 2);
+    const u32 sACC = s5, sZO = s5 + 1, sZC = s5 + 2, sRH = s5 + 3, sRHP = s5 + 4, sRG = s5 + 5, sRGP = s5 + 6;
     const Ex LWW = sumW(pwW), LWX = sumW(pwX), LWH = sumW(pwH);
     auto timesW = [&](const vector<PW> &pw, Ex f) {
       vector<Ex> W(pw.size());
@@ -943,23 +949,41 @@ struct AttentionSubProof {
       // First, ZC, RH, RHP, the IB_k, RH2 and RHP2 against U3's tables.
       {
         Aff zc_ = S_(sZC), rh = S_(sRH), rhp = S_(sRHP), r2 = S_(s5h), r2p = S_(s5h + 1);
+        Aff rg, rgp, r2g, r2gp;
+        if (w4) rg = S_(sRG), rgp = S_(sRGP), r2g = S_(s5h + 2), r2gp = S_(s5h + 3);
         for (auto &w : pwW) {
           affAdd(zc_, overG(zgW, [&](u64 g) { return shV(hW, A.oZr, 4, H, w.lam, g * HA + w.a); }), m1 * w.wp);
           affAdd(rh, overG(zgW, [&](u64 g) { return XL(tO, TenAt{A.oRh, 1, Lam, dq}, w.lam, g * HA + w.a, zcW); }),
                  m1 * w.wp);
           affAdd(rhp, overG(zgW, [&](u64 g) { return XL(tO, TenAt{A.oRhp, 1, Lam, dq}, w.lam, g * HA + w.a, zcW); }),
                  m1 * w.wp);
+          if (w4) {
+            affAdd(rg, overG(zgW, [&](u64 g) { return XL(tO, TenAt{A.oRg, 1, Lam, dq}, w.lam, g * HA + w.a, zcW); }),
+                   m1 * w.wp);
+            affAdd(rgp, overG(zgW, [&](u64 g) { return XL(tO, TenAt{A.oRgp, 1, Lam, dq}, w.lam, g * HA + w.a, zcW); }),
+                   m1 * w.wp);
+          }
         }
         for (auto &w : pwH) {
           affAdd(r2, overG(zgH, [&](u64 g) { return XL(tO, TenAt{A.oRh, 1, Lam, dq}, w.lam, g * HA + w.a, zcH); }),
                  m1 * w.wp);
           affAdd(r2p, overG(zgH, [&](u64 g) { return XL(tO, TenAt{A.oRhp, 1, Lam, dq}, w.lam, g * HA + w.a, zcH); }),
                  m1 * w.wp);
+          if (w4) {
+            affAdd(r2g, overG(zgH, [&](u64 g) { return XL(tO, TenAt{A.oRg, 1, Lam, dq}, w.lam, g * HA + w.a, zcH); }),
+                   m1 * w.wp);
+            affAdd(r2gp, overG(zgH, [&](u64 g) { return XL(tO, TenAt{A.oRgp, 1, Lam, dq}, w.lam, g * HA + w.a, zcH); }),
+                   m1 * w.wp);
+          }
         }
         // These claims follow the order in which the values are sent.
         F.lin(zc_);
         F.lin(rh);
         F.lin(rhp);
+        if (w4) {
+          F.lin(rg);
+          F.lin(rgp);
+        }
         for (int k = 0; k < lI; k++) {
           Aff f = S_(sIB + (u32)k);
           for (auto &w : pwX)
@@ -970,13 +994,21 @@ struct AttentionSubProof {
         }
         F.lin(r2);
         F.lin(r2p);
+        if (w4) {
+          F.lin(r2g);
+          F.lin(r2gp);
+        }
         const Aff REM = S_(sACC) * eI(2) + S_(sZC) - S_(sZO) * eI(2);
         Aff ib;
         for (int k = 0; k < lI; k++) affAdd(ib, S_(sIB + (u32)k), eI(1ll << k));
         // tw0, tw1: WL's keys; tIX: IX's. docs/format/11-3-attention-segment.md,
         // "The claims, in order", group 5.
-        const Aff tw0 = REM - (S_(sRH) + affC(eS(LWW, 128))) * eI(65536),
-              tw1 = S_(sZC) * eI(2) - affC(LWW) - REM - (S_(sRHP) + affC(eS(LWW, 128))) * eI(65536);
+        Aff tw0 = REM - (S_(sRH) + affC(eS(LWW, 128))) * eI(65536),
+            tw1 = S_(sZC) * eI(2) - affC(LWW) - REM - (S_(sRHP) + affC(eS(LWW, 128))) * eI(65536);
+        if (w4) {
+          tw0 = tw0 - (S_(sRG) + affC(eS(LWW, 128))) * eI(1ll << 24);
+          tw1 = tw1 - (S_(sRGP) + affC(eS(LWW, 128))) * eI(1ll << 24);
+        }
         const Aff tWL = tw0 * (eO() - zsl) + tw1 * zsl;
         // ib is an absolute position (lI bits); the query's is p0 + i.
         const Aff tIX = (affC(LWX * (idOf(ziX, lt) + eI((i64)cf.p0))) - ib) * eI(1ll << (16 - lI));
@@ -990,7 +1022,12 @@ struct AttentionSubProof {
           }
         // WH's key: (rh + 128) + 2^20 (rhp + 128), from RH2 and RHP2.
         const size_t qW = (size_t)(cW - &calls[0]);
+        // With wd = 4 the fourth bytes' key, from RG2 and RGP2, where zsH is 1.
         KF[qW] = (S_(s5h) + affC(eS(LWH, 128))) + (S_(s5h + 1) + affC(eS(LWH, 128))) * eI(1ll << 20);
+        if (w4) {
+          const Aff j1 = (S_(s5h + 2) + affC(eS(LWH, 128))) + (S_(s5h + 3) + affC(eS(LWH, 128))) * eI(1ll << 20);
+          KF[qW] = KF[qW] * (eO() - zsH) + j1 * zsH;
+        }
         joined[qW]++;
         F.lin(scE.rowU);
         const Ex *rgE = scE.r.data();

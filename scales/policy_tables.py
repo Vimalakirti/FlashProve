@@ -22,8 +22,9 @@ what it finds. It does not test where the lines are; the verifier does.
 With --strip, the program prints the file without its digest lines and interprets no other line.
 
 To compute the lines, the program needs a file with "prof 20" and NE above 0, because only such a
-model has all four tables. It rejects cs above 12 and S above 31, where an entry would not fit a
-32-bit word. It does not test whether the verifier accepts the file's values. Time and memory grow
+model has all four tables. It rejects cs above 12 and S above 63. The line S holds S + 32 (wd - 3), wd
+the bytes of attention's division remainder; the softmax table takes S mod 32, which keeps an entry
+within a 32-bit word. It does not test whether the verifier accepts the file's values. Time and memory grow
 with the rotary tables (2^lt * dh entries) and the softmax table (in proportion to 2^rx).
 
 Exit status:
@@ -344,7 +345,7 @@ _OPTIONAL = ("eg", "smax", "gcl", "lP")
 _MOST_DIGITS = 20  # the most digits that a value may have after its leading zeros; the format's values have at most 10
 # The largest values at which every hashed entry is a 32-bit word: a rotary entry plus _OFFSET is not negative, and the
 # first softmax entry, 2^S, is below 2^32.
-_LARGEST = {"cs": 12, "S": 31}
+_LARGEST = {"cs": 12, "S": 63}
 
 
 def _parameters(lines):
@@ -401,7 +402,7 @@ def digests(lines):
         [entry + _OFFSET for entry in silu_table(p.get("eg", 8), p.get("smax", 4095))],
         sigmoid,
         [entry + _OFFSET for table in rotary_tables(_rotary_positions(p), p["dh"], p["cs"], p["theta0"]) for entry in table],
-        softmax_table(p["S"], p["rx"]),
+        softmax_table(p["S"] % 32, p["rx"]),  # the line S holds S + 32 (wd - 3)
     )
     return [hash_words(_TABLE_NUMBER, words) for words in hashed]
 

@@ -2000,9 +2000,11 @@ static int runStage(const StageInputs &in) {
       c.lgk = clog2(h.Gk);
       c.ldh = ldh;
       c.ll = ll;
-      // Tested before the cast. shape() requires S <= 14 and lt + S + 1 <= 24 (3-byte remainder).
-      if (h.Sx >= 32) refuse("af-policy-wd");
-      c.S = (int)h.Sx;
+      // The line S holds S + 32 (wd - 3), wd the bytes of a division's remainder: 3, or 4 (cut to 3 or
+      // 4 here; shape() requires S <= 14 and lI + S + 1 <= 8 wd).
+      if (h.Sx >= 64) refuse("af-policy-wd");
+      c.wd = 3 + (int)(h.Sx / 32);
+      c.S = (int)(h.Sx % 32);
       c.rx = (int)h.rx;
       c.kFD = (int)h.kFD;
       c.lmS = (int)h.lmS;
@@ -2474,8 +2476,8 @@ static int runStage(const StageInputs &in) {
     }
   string notServed =
       servedForm({h.NE > 0, residualStreamLimbs == 5, RCL && GCL, h.toksrc == 1, layoutP != nullptr,
-                    tblAt == TBLW, !egSeen && !smaxSeen, h.Sx < 32, h.D == 2048, oneShift, onePlacement,
-                    h.Sx == 12 && h.rx == 8, rotaryServed(h.theta0, dh, h.lt),
+                    tblAt == TBLW, !egSeen && !smaxSeen, h.Sx < 32 || LP, h.D == 2048, oneShift, onePlacement,
+                    h.Sx % 32 == 12 && h.rx == 8, rotaryServed(h.theta0, dh, LP ? clog2((1ull << LP) + (1ull << h.lt)) : h.lt),
                     normShifts, twoCodesH,
                     !ask.nextTokenAsked || ((u64)so.r + 1 == T && so.e == T),
                     // A planning call has neither -next-token nor -policy, which meets next-token

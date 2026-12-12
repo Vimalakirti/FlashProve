@@ -751,6 +751,7 @@ public:
     x.e = (unsigned)A.nvE, x.value_m = (unsigned)A.nvM, x.value_d = (unsigned)A.nvD, x.attained = (unsigned)A.nvF;
     x.bits = (unsigned)A.nvH;
     x.lI = (unsigned)A.P.p.lI, x.value_r = A.P.p.lP ? (unsigned)A.nvR : 0;
+    x.wd = (unsigned)A.P.p.wd;
     x.tie = A.P.p.lP ? 2u * (unsigned)A.P.p.Lam : 0, x.tie_lk = A.P.p.lP ? (unsigned)A.tieLk() : 0;
     x.prefix_tables = (unsigned)A.nPf, x.prefix_values = A.nPf ? (unsigned)(A.npf * A.P.p.Lam) : 0;
     // The powers of the last round's challenge batch W's claims, then the range check's equations.

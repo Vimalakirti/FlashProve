@@ -1997,12 +1997,12 @@ verifier gives an acceptance only if:
 | `five-limbs` | the line `xl 5` is there |
 | `placement-table` | the configuration directory has a layout file (without one the call is rejected earlier) |
 | `no-range-words` | neither the line `eg` nor the line `smax` is there |
-| `three-bytes` | S is below 32 (a file with a larger value is rejected earlier) |
+| `three-bytes` | S is below 32, or below 64 with a line `lP` (a file with a value of 64 or more is rejected earlier) |
 | `ring-degree` | D is 2048 |
 | `one-shift` | all layers of a group of layers have the same word sh in `KL.bin` |
 | `one-placement` | the layout file places the matrices that another sub-proof reads in the same way in all groups of layers, number by number, the letter of each block's line among them (13.4, step 7) |
 | `softmax-table` | S is 12 and rx is 8 |
-| `rotary-table` | theta0 is 10000 or 500000, dh is at most 128, lt is at most 10 |
+| `rotary-table` | theta0 is 10000 or 500000, dh is at most 128, lt is at most 10; with a line `lP`, lI = ceil(log2(2^lP + 2^lt)) is at most 13 instead |
 
 The ten rows of this table are not the ten conditions on hiding (`main-rows` to `batch`; 16.1),
 which are a duty of committers and provers and, but for three parts of them (the start of this
@@ -2187,7 +2187,7 @@ with such a fault is rejected by the stage key, the first in the order:
 | `policy-call-list-A` | The lines `callA`: at least one and at most 12; the kind is KR, KFD, R16 or WH; no two have one name; each call's segment is one of RM RD FM FD WL WH IX; and with one call for each different shift sh of a group of layers, for the kinds that begin with K, there are at most 12 calls. | `policy.txt`, `KL.bin` | 
 | `af-shape-heads` | G is a power of two and divides H. | `policy.txt` | 
 | `shape-request-matrix-A` | lt <= lmh <= 24; lt <= lmo <= 24; lmbA <= 24; lmS <= 24; 1 <= NAs <= 64. | `policy.txt` | 
-| `af-policy-wd` | S is below 32. | `policy.txt` | 
+| `af-policy-wd` | S is below 64 (S + 32 (wd - 3): wd, the bytes of a division's remainder, 3 or 4). | `policy.txt` | 
 | `policy-iotaA` | iotaA_0 is 32 plus the depth of a tree of the attention sub-proof's lookup forest, in every group of layers. | `policy.txt` | 
 | `plan-tensor-layout` | The feed-forward sub-proof, which owns the request matrix qa, and the attention sub-proof, which reads it, list the same tensors q, kx, v, o with the same numbers; Lam, H dh, G dh and la - lt are the same on both sides; 2^(la - lt) divides dh; and the four tensors have H dh or G dh features (11.3). The same name guards comparisons of the program's own numbers inside the sub-proofs. | `policy.txt` | 
 | `table-digest-exp` | The softmax table that the verifier has computed has the digest of the lines `texp0` to `texp7` (R15.6), where the file has these lines. | `policy.txt` | 
