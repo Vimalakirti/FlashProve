@@ -16,11 +16,14 @@
 # and on LONG
 #   D  a session of J chunks that attend to each other: one reply of J T positions (A to C cannot
 #      prove such a reply at all: each request is a window of T positions)
+# and, if ONESHOT names the work folder of a kit whose T is J times LONG's, with the same reply as
+# its in/example.req (target_small_f2_exr2_lt8 for J = 4: its README says how it was made),
+#   E  that reply proved in one request, which can start only once the whole reply exists
 # Every proof is checked with cp_verify; a run whose proofs are not all accepted is reported as such.
 # Prints one line per mode: wall seconds from the first request to the last proof, seconds from the
 # last request to the last proof (latency after the last token), proof bytes, and whether cp_verify
 # accepted every proof (with its seconds for A and B; for C and D the chunks' proving seconds).
-#   BUILD=... PLAIN=... LONG=... CHUNKS=... [J=3] [GAP=0] tests/bench_sessions.sh
+#   BUILD=... PLAIN=... LONG=... CHUNKS=... [J=3] [GAP=0] [ONESHOT=...] tests/bench_sessions.sh
 set -u
 B=${BUILD:?set BUILD}
 P=${PLAIN:?set PLAIN}
@@ -33,6 +36,15 @@ now() { date +%s.%N; }
 idof() { sed -n 's/^commitment ID: //p' "$1/cp_commit.log" | tr -d ' '; }
 bytes() { stat -c %s "$@" | awk '{s += $1} END {print s + 0}'; }
 row() { printf '%s | %s | %s | %s | %s | %s | %s | %s\n' "$@"; }
+# A running service's seconds in a log of cp_prove -in: from "measure: ready" (start-up done) to the
+# batch's proofs staged, so that the process's start-up, which a service pays once, is left out as
+# it is for the sessions (tests/session_test.sh hands chunk 0 over after "ready"). "startup" prints
+# the seconds from the process's start to "ready" instead.
+served() {
+  awk '/^measure: ready / { r = $3; p = $5 } /^measure: batch / { for (i = 1; i < NF; i++) if ($i == "staged") st = $(i + 1) }
+       END { if (mode == "startup") printf "%.3f", r - p; else printf "%.3f", st - r }' mode="${2:-}" "$1"
+}
+sum_served() { local s=0 f; for f in "$@"; do s=$(echo "$s + $(served "$f")" | bc); done; echo "$s"; }
 # From the lines "measure: batch" of the logs given: the seconds of the requests' first chains
 # (waves) and of the opening (fold_begin, fold_walk, fold_finish, claims), summed over the batches.
 stages() {
@@ -69,32 +81,32 @@ verify_all() { # work folder, folder with <j>.req, <j>.y, <j>.proof; prints "ok 
 }
 R=$P/bench
 rm -rf "$R" && mkdir -m 700 -p "$R"
-echo "mode | requests | positions per reply | wall s (first request to last proof) | s after the last request | proof bytes | cp_verify | stages (s)"
+echo "mode | requests | positions per reply | service s (first request to last proof) | s after the last request | proof bytes | cp_verify | stages (s)"
+echo "(A, B: seconds from cp_prove's \"ready\" to its proofs staged, summed over A's processes as one service would run them back to back; each process's start-up is printed apart. C, D: from chunk 0's hand-over, after \"ready\", to the proofs' release.)"
 
 # A: each request alone.
 mkdir -p "$R/A/all"
 t0=$(now)
 for ((j = 0; j < J; j++)); do
-  mkdir -p "$R/A/$j/in" "$R/A/$j/out"
+  mkdir -p "$R/A/$j/in"  # -out must not exist yet (cp-spool)
   mkreq "$R/A/$j/in/$j.req" "$j"
   cp "$R/A/$j/in/$j.req" "$R/A/all/$j.req"
-  tl=$(now)
   prove "$P" "$R/A/$j/in" "$R/A/$j/out" "$R/A/$j/prove.log"
   cp "$R/A/$j/out/$j.y" "$R/A/$j/out/$j.proof" "$R/A/all/" 2>/dev/null
 done
 t1=$(now)
 v=$(verify_all "$P" "$R/A/all")
-row A "$J" T "$(echo "$t1 - $t0" | bc)" "$(echo "$t1 - $tl" | bc)" "$(bytes "$R"/A/all/*.proof)" "$v" "$(stages "$R"/A/*/prove.log)"
+row A "$J" T "$(sum_served "$R"/A/*/prove.log)" "$(served "$R/A/$((J - 1))/prove.log")" "$(bytes "$R"/A/all/*.proof)" "$v" "$(stages "$R"/A/*/prove.log), start-up $(served "$R/A/0/prove.log" startup) per process, process wall $(echo "$t1 - $t0" | bc) in all"
 
 # B: one batch.
-mkdir -p "$R/B/in" "$R/B/out"
+mkdir -p "$R/B/in"
 for ((j = 0; j < J; j++)); do mkreq "$R/B/in/$j.req" "$j"; done
 t0=$(now)
 prove "$P" "$R/B/in" "$R/B/out" "$R/B/prove.log"
 t1=$(now)
 cp "$R"/B/in/*.req "$R/B/out/"
 v=$(verify_all "$P" "$R/B/out")
-row B "$J" T "$(echo "$t1 - $t0" | bc)" "$(echo "$t1 - $t0" | bc)" "$(bytes "$R"/B/out/*.proof)" "$v" "$(stages "$R"/B/prove.log)"
+row B "$J" T "$(served "$R/B/prove.log")" "$(served "$R/B/prove.log")" "$(bytes "$R"/B/out/*.proof)" "$v" "$(stages "$R"/B/prove.log), start-up $(served "$R/B/prove.log" startup), process wall $(echo "$t1 - $t0" | bc)"
 
 # C and D: sessions, through tests/session_test.sh, which times the hand-over of each chunk and the
 # close, and checks the proofs.
@@ -116,4 +128,13 @@ session() { # mode, work folder, [CHUNKS]
 }
 session C "$P" "" T
 session D "$L" "$C" "$J T"
+if [ -n "${ONESHOT:-}" ]; then
+  O=$ONESHOT
+  t0=$(now)
+  prove "$O" "$O/in" "$R/E-out" "$R/E-prove.log"
+  t1=$(now)
+  "$B/cp_verify" "$O/config" "$O/ivk" "$O/in/example.req" "$R/E-out/example.y" "$R/E-out/example.proof" -id "$(idof "$O")" > "$R/E-verify.log" 2>&1
+  v="$([ $? = 0 ] && echo ok || echo FAILED) ($(tail -n 1 "$R/E-verify.log"))"
+  row E 1 "$J T in one" "$(served "$R/E-prove.log")" "$(served "$R/E-prove.log")" "$(bytes "$R/E-out/example.proof")" "$v" "$(stages "$R/E-prove.log"), start-up $(served "$R/E-prove.log" startup), process wall $(echo "$t1 - $t0" | bc)"
+fi
 echo "per-stage times: $R/*/prove.log, $P/session/prove.log, $L/session/prove.log (lines measure:)"

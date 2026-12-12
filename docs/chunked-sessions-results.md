@@ -1,0 +1,153 @@
+# Chunked sessions: what the measurements show (small size, A100)
+
+This page answers one question with runs that anyone can repeat: does proving a reply as a chunked
+session ([design](chunked-sessions-design.md)) bring a benefit over the ways that FlashProve
+already proves replies, or unlock something that they cannot do? Every number below comes from a
+run in which `cp_verify` accepted every proof. Nothing here is a security claim: the bits in the
+verifier's lines are no security level ([known limits](../guide/known-limits.md)).
+
+**Short answer, at small size.** Sessions do what nothing else in the repository does: they prove
+a reply whose chunks attend to one another while the reply is still being written, chunk by chunk.
+But at this size **a one-shot proof of the same reply, with a larger T, is faster and smaller**:
+2.6 s and 6.0 MB, against 3.9 s after the last token and 22.2 MB for a 4-chunk session. So these
+runs **do not show** a latency or size benefit. A benefit can exist only where a one-shot proof of
+the whole reply is too slow or does not fit. That holds at full size, where it has not been
+measured. Two overheads that these runs locate, and that can be removed, decide much of the
+outcome (section 4).
+
+## 1. What ran
+
+- Harness: [`prover/tests/bench_sessions.sh`](../prover/tests/bench_sessions.sh). Programs: one
+  measuring build of this branch (`cp_prove -measure`, `cp_commit`, `cp_verify`). Machine: one
+  NVIDIA A100 80 GB (other GPUs idle), synthetic weights, the default proof-of-work setting.
+- Model: target_small_f2_exr2's (8 layers, d = 512, 4 routed experts, `exr 2`), in three kits:
+
+| kit | T (positions per request) | used for |
+|---|---|---|
+| [target_small_f2_exr2](../prover/examples/target_small_f2_exr2/README.md) | 64 | A, B, C |
+| [target_small_f2_exr2_lp8](../prover/examples/target_small_f2_exr2_lp8/README.md) | 64, prefix up to 2^8 | D |
+| [target_small_f2_exr2_lt8](../prover/examples/target_small_f2_exr2_lt8/README.md) | 256 | E |
+
+- Modes, for J requests or chunks of T = 64 positions:
+  - **A**: each request proved alone, one `cp_prove` each; J openings.
+  - **B**: one batch of J requests; one opening, which starts after the last request.
+  - **C**: a session of J chunks of independent windows; each chunk is proved when it arrives, and
+    the opening runs at the close.
+  - **D**: a session of J chunks that attend to every earlier chunk: one reply of J·64 positions.
+    A, B and C cannot express such a reply: each of their requests is its own window of 64
+    positions.
+  - **E** (J = 4 only): D's 256-token reply, the same tokens, proved as one request of T = 256.
+    It can start only once the whole reply exists.
+- Timing. For A, B and E, from cp_prove's line `measure: ready` (start-up done) to the batch's proofs
+  staged. Start-up (1.5–2.7 s: keys, weights pinned) is left out, as a running service pays it once.
+  It is printed apart. For C and D, from chunk 0's hand-over, which comes after "ready", to the
+  proofs' release, close included. "After the last request" is the time from the last request or
+  chunk to the last proof: the latency that a client sees once its reply is complete. Chunks were
+  handed over back to back (GAP = 0).
+- Proofs. Every proof of every run was checked by `cp_verify` (A, B, E: one call per proof; C, D:
+  `cp_verify -session`), with the commitment ID that `cp_commit` printed. In all 12 runs of the harness (three each at J = 3, 4, 5, and three of E against
+  D at J = 4 apart) every proof was accepted: `YES`, exit 0. E: `covered: r=15 e=256`, commitment ID
+  bee8c1ab8ed357e2a7a87d9b753a04aaf54b899808c9be886e818f726253157b. The exr2 work folder:
+  560e44739a743c1160ad901284a0c283b37f5d41f28023970624ab01a859c9ba. lp8:
+  06aa86864d5a9861bb239bdb28a5ca5fb6d364c2aa7ab78c289e94806a1974e0.
+
+## 2. Results
+
+Seconds as the median of three runs (range in brackets); bytes of all proof files, the session
+file included.
+
+**J = 4 (with E):**
+
+| mode | reply | service s | s after the last request | proof bytes |
+|---|---|---|---|---|
+| A | 4 windows of 64 | 6.64 [6.09–7.54] | 1.47 [1.42–2.16] | 16.6 MB |
+| B | 4 windows of 64 | 3.72 [3.67–3.86] | 3.72 [3.67–3.86] | 16.6 MB |
+| C | 4 windows of 64 | 4.52 [3.78–5.09] | 1.62 [1.14–1.96] | 16.6 MB |
+| D | 1 reply of 256 | 7.62 [7.32–7.72] | 3.93 [3.67–4.15] | 22.2 MB |
+| E | 1 reply of 256 | 2.64 [2.61–2.65] | 2.64 [2.61–2.65] | 6.0 MB |
+
+**J = 3 and J = 5 (A–D):**
+
+| mode | J = 3: service | J = 3: after last | J = 5: service | J = 5: after last |
+|---|---|---|---|---|
+| A | 4.70 [3.90–4.95] | 1.52 [1.11–1.89] | 9.32 [8.07–9.96] | 1.33 [1.27–2.25] |
+| B | 3.02 [2.91–3.61] | 3.02 [2.91–3.61] | 5.10 [4.31–5.13] | 5.10 [4.31–5.13] |
+| C | 3.32 [2.93–3.55] | 1.26 [1.18–1.37] | 5.34 [3.99–5.73] | 1.65 [1.23–1.94] |
+| D | 6.14 [5.72–7.55] | 3.52 [3.31–4.56] | 11.48 [10.59–12.23] | 5.39 [4.75–6.14] |
+
+Stages of D at J = 4 (from `measure:` lines): chunks' first chains 6.1–6.8 s in all (E's: 2.0–2.1
+s); close 2.5–3.0 s, of which the J KV shared chains take 1.8 s, one after the other.
+
+## 3. What these numbers show, and what they do not
+
+1. **Sessions work end to end.** At J = 3, 4 and 5, every session's proofs were accepted, and
+   chunk k's attention over chunks 0..k−1 was checked against the integer model's tokens.
+   Earlier, all 10 tampered sessions were refused (nine `session-refused`, one
+   `reply-differs`; design doc, Phase 3).
+2. **Latency after the last token: C is flat in J, B grows with it.** C stays at 1.3–1.7 s while B
+   goes from 3.0 s to 5.1 s, because B's opening waits for the whole batch. A is flat too, but pays
+   one opening per request: A's service time grows fastest (4.7 → 9.3 s).
+3. **D's latency is not flat.** D goes from 3.5 s to 5.4 s as J grows, because the close runs one KV
+   shared chain per chunk, one after the other, and later chunks read more prefix.
+4. **At this size the session loses to a one-shot proof of the same reply.** E proves D's 256
+   tokens in 2.6 s, against 3.9 s after the last token and 7.6 s in all for D, and in 6.0 MB
+   against 22.2 MB. Two causes:
+   - Each chunk is a whole request proof, with message lengths fixed by the kit's group lines
+     (2^17 at small size) whatever T is. So four chunks of 64 cost far more than one request of
+     256: 6.5 s of first chains against 2.0 s.
+   - Each chunk's file carries its own copy of the weight table's shared chain (about 4 MB here),
+     so session bytes grow by about 4–5 MB per chunk.
+5. **What is unlocked, precisely.** A session proves a reply of up to 2^lP + T positions while
+   holding GPU memory for one chunk of T. Each chunk is proved while later tokens are still being
+   generated. A one-shot proof needs T' ≥ the reply's length: memory grows with T', and nothing can
+   start before the last token. Here the memory figure that `cp_prove` computes from the shape was
+   0.20 GB per chunk against 0.33 GB for E, weights not counted. At this size both fit easily, so
+   the unlock shows no gain here. The gain would come at full size, where T = 1,024 and a 4,096-token
+   one-shot request would need lt = 12: that has neither been configured nor measured.
+
+Not shown by these runs:
+- full size;
+- an H100;
+- real weights;
+- interleaving with real generation (GAP = 0 here: chunks were proved back to back, not hidden
+  under generation time);
+- memory at full size;
+- any hiding property.
+
+## 4. What would change the outcome, and what to measure next
+
+Two overheads that these runs locate, both protocol-preserving and removable:
+
+1. **One weight-table shared chain per session, not per chunk.** All chunks of a session already
+   stand in one binding tree, so their shared chains are the same bytes. Storing the chain once, in
+   the session's file, would save about 4 MB per chunk after the first, and the verifier's work on
+   it.
+2. **The close in parallel.** The J KV shared chains are independent, so they can run on separate
+   streams or be batched. That would make the close nearly flat in J: here 1.8 s of D's 2.5–3.0 s
+   close at J = 4.
+
+The break-even condition. Let E(J·T) be the time of a one-shot proof of the whole reply, chunk(T)
+the time of the last chunk's proof, and close(J) the time of the close. Then, with generation
+hiding the earlier chunks, a session gives lower latency after the last token when
+**E(J·T) > chunk(T) + close(J)**. Here E(256) = 2.6 s against chunk(64) + close(4) ≈ 1.1 + 2.6 s.
+At full size, compute grows with T and the fixed costs matter less, so the inequality may turn.
+Measuring that is the H100 run's main job:
+
+- E at full size with T = 1,024, and with lt = 11 and 12 if they fit in memory. "Does not fit" is
+  itself the unlock result.
+- D at full size with T = 1,024 and J = 2 and 4 (kit `target_small_f2_exr2_lp8_w4`'s settings
+  scaled: lP = 12, wd = 4), with GAP set to the inference GPU's real time per chunk. Inference runs
+  on the second H100.
+- Peak GPU memory of both: from `cp_prove`'s estimate, and measured.
+
+Repeat this page's runs:
+
+```
+BUILD=<measuring build> PLAIN=<target_small_f2_exr2 work folder> LONG=<..._lp8 work folder> \
+  CHUNKS=<session_requests.py output, 5 chunks> ONESHOT=<..._lt8 work folder> J=4 \
+  prover/tests/bench_sessions.sh
+```
+
+The work folders come from `prover/examples/run_target_example.sh <kit> <folder>`. The runs here
+are in `bench_J4.log`, `bench_reps.log` and `bench_ED.log` of the measuring machine, not in this
+repository.
