@@ -229,6 +229,36 @@ values of `target_full_f2/policy.txt`, the full-size example configuration (sect
    closing (rows 23 to 25). A verifier that adds the same claims in another order tests another
    equation.
 
+#### Region R: the line `lP` (chunked sessions)
+
+The optional parameter line `lP n` (1 <= n <= 15, after `exr`) adds a third region of score tiles,
+region R, for a chunk of a session ([../chunked-sessions-design.md](../chunked-sessions-design.md),
+3.3.1, which is the full statement; this section gives only what changes in the segment). Without
+the line nothing below applies and the segment is the one described above. This part is checked by
+`cp_verify` and by tests; the Lean verifier and its theorems do not cover it.
+
+- *Numbers.* PR = 2^lP prefix key positions, PR >= T; lI = clog2(PR + T), the bits of an absolute
+  key position, lI <= 16; nTP = PR / B; nR = lgk + lt + lP. A chunk proves positions p0 .. p0 + T - 1,
+  p0 = k T for chunk k; `cp_verify` takes p0 = 0 only until the session's tables of keys and values
+  are read (milestone 5c-2).
+- *Calls.* The call lists must be `KR RM RD RR|KFD FM FD FR|R16 WL IX|WH WH|`: segment `RR` in the
+  call of kind `KR`, segment `FR` in the call of kind `KFD`, each of nR key bits.
+- *Cells.* `as` holds region R's five planes after those of regions M and D: plane x of piece
+  (lam, a) of region R starts at cell 5 NP (2^nM + 2^nD) + ((x Lam + lam) HA + a) 2^nR. Tile (I, J),
+  I < nT, J < nTP, pairs query position I B + il with prefix position J B + jl. Its key's D' is
+  m - s below p0 and m - s + Om from p0 on, where the prefix's key is 0.
+- *Scalars and rounds.* Per unit of `RR`: 3 plane values, as for `RM`. Per unit of `FR`: as for `FD`,
+  with an SC3 over (hk, I, J, channel), lgk + lt - lB + lP - lB + ldh variables; its B end value is
+  the prefix's key, which is 0 below p0 = 0, so its claim is B* = 0 and FR has no `qa` table of keys.
+  Row 5's index bits are lI, not lt. Row 6 sends three sums, CL0 + CL1 + CL2 = ACC + gam ZC, and a
+  third value product over region R, over (hk, I, J, jl), whose B end value is gam (the prefix's
+  values, 0 while p0 = 0). The sumcheck SD has lI rounds over j (degree 2), lgk rounds (degree
+  lI + 2) and lt rounds (degree lI + 1), and Lam + NP lI end values; KC_lam's claim is multiplied by
+  eq(pj_hi, p0 / T), pj_hi the first lI - lt coordinates of pj. Claim 8 reads lI bits.
+- *`U3`.* `as` has a fourth table TA_VR at region R's point of the third value product; `qa` has no
+  table for FR's keys or for region R's values.
+- *IX key.* 2^(16 - lI) (p0 + i - ib(i)), ib(i) an absolute position of lI bits.
+
 #### What this part does not specify
 
 This first half gives the order of the rounds and the counts; the second half gives the integer

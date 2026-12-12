@@ -34,6 +34,8 @@ blk::Sized sizedH;        // sizes and codes, from subH and the parameter file
 blk::ReqLayout layoutH;   // where each array's elements lie
 // blk::configure()'s result: sizes, every chain's plan, the configuration files' digest.
 std::unique_ptr<blk::Configured> confH;
+// A session call's (-session): the configuration with the plans of each chunk's chains.
+std::unique_ptr<blk::SessionConfigured> sessH;
 // Prints `name: why`; refuse() (vf_common.h) then prints `NO: name` and exits.
 auto refuseWhyH = [&](const char *name, const std::string &why) {
   printf("%s: %s\n", name, why.c_str());
@@ -254,6 +256,13 @@ auto buildLinksH = [&]() -> bool {
   stageShapesMade = nullptr;
   if (!confH->refused().empty()) refuseWhyH("parameters-not-admitted", confH->refused());
   sizedH = confH->sized(); // so later code and `blk::check_proof` use one computation of the sizes
+  if (SESSION) {
+    // configure_session() runs blk::configure() again on the same files, with the same shapes.
+    stageShapesMade = &made;
+    sessH.reset(new blk::SessionConfigured(blk::configure_session({polB, *layoutP, klBytesH}, stageShapesOf, kvOfH)));
+    stageShapesMade = nullptr;
+    if (!sessH->refused().empty()) refuseWhyH("session-not-admitted", sessH->refused());
+  }
   return true;
 };
 // Returns one line per segment, for printing.
@@ -281,10 +290,36 @@ auto pendingRowH = [&](blk::VerifierContext &V, blk::OracleId indexMasks, const 
   WsPending p = wsPending(wsLay, o, claims, S);
   return blk::member_pending_row(std::move(p.g), std::move(p.psi), V.st.masks(indexMasks).take(), p.beta, p.target);
 };
+/* The pending row that attention sub-proof g leaves on its chunk's KV table (cp_verify.cpp, kvMatH):
+   its tie's merge (vf_attention_check.h, step 7b) says fv' = fv + beta c with
+     fv = sum_{x, lam, hk} rho_(x Lam + lam) eq(pt, rm) eq(zg, hk) KV[(x L + g Lam + lam) Gk + hk](rm),
+   pt = (zi; zc) the tie's point on the columns, rm the merge's (both the highest column bit first).
+   c: the next entry of the chunk's index-mask message for KV claims (`m`). */
+auto tiePendingH = [&](blk::VerifierContext &V, blk::OracleId m, u64 g, const blk::LinShape &S) {
+  const AttentionSubProof &X = AH2[g];
+  const int kc = (int)kvMatH.k_col, lgkT = (int)X.tieZg.size();
+  if (X.tieM.rm.size() != (size_t)kc || X.tiePt.size() != (size_t)kc || X.tieRho.size() != 2 * Lam) refuse("internal-tie-form");
+  const Ex f = eqPts(X.tiePt.data(), X.tieM.rm.data(), kc);
+  const vector<Ex> eg = eqTab(X.tieZg.data(), lgkT);
+  const u64 Gk = h.Gk;
+  if (eg.size() < Gk) refuse("internal-tie-form");
+  std::vector<blk::Tensor> gs;
+  for (u64 x = 0; x < 2; x++) {
+    auto values = std::make_shared<vector<blk::E>>(Lam * Gk);
+    for (u64 lam = 0; lam < Lam; lam++)
+      for (u64 hk = 0; hk < Gk; hk++) (*values)[lam * Gk + hk] = toBlkE(X.tieRho[x * Lam + lam] * f * eg[hk]);
+    std::vector<blk::Tensor> part = blk::member_weights_on_rows(S, (x * h.L + g * Lam) * Gk, std::move(values));
+    gs.insert(gs.end(), part.begin(), part.end());
+  }
+  std::vector<blk::E> psi(kc);
+  for (int i = 0; i < kc; i++) psi[i] = toBlkE(X.tieM.rm[kc - 1 - i]);
+  return blk::member_pending_row(std::move(gs), std::move(psi), V.st.masks(m).take(), toBlkE(X.tieM.beta), toBlkE(X.tieM.fvp));
+};
 /* Checks a proof's segments in turn, for `blk::check_proof` (blocks/frame/check.h). A sub-proof's
  * function ends the process on a fault (`refuse`). Returns false if the frame's `first` or `finish`
  * failed. */
 double linksEndH = 0; // when `runLinksH` finished, for a printed timing
+vector<blk::OracleId> atStartH; // the first chain's index-mask messages, as runLinksH found them
 auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::LinksResult &out) -> bool {
   if (!namingDone) refuse("internal-naming-first"); // set once format and commitment are identified
   mb::ChainCheck check(V, mb::ChainShape{x.shape, x.layout});
@@ -295,7 +330,9 @@ auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::
     if (!check.first()) return false;
     const double sFirst = now() - tFirst;
     if (!l) {
-      if (check.frame().at_start().size() != 1) refuse("plan-link");
+      // A session's chunk has one more for the claims on its KV table.
+      if (check.frame().at_start().size() != (SESSION ? 2u : 1u)) refuse("plan-link");
+      atStartH = check.frame().at_start();
       out.index_masks = check.frame().at_start()[0];
       // The index-mask message needs a free entry per pending claim and those that batching them
       // takes. The number follows from the parameter file; blocks/ ends the process on too few.
@@ -342,4 +379,22 @@ auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::
   linksEndH = now();
   if (!quiet) printf("seconds: the links' last proximity test (the frame's finish()) %.3f\n", linksEndH - tFinish);
   return finished;
+};
+// For blk::check_session: a chunk's segments as runLinksH checks them, then its claims on its KV table.
+// loadChunkH (cp_verify.cpp) sets the statement of chunk k first.
+std::function<void(unsigned)> loadChunkH;
+auto runChunkLinksH = [&](blk::VerifierContext &V, const blk::ChunkPublic &cx, unsigned k, blk::KvLinksResult &out) -> bool {
+  if (!loadChunkH) refuse("internal-session-order");
+  loadChunkH(k);
+  for (auto &c : forkRan) c = 0;
+  if (!runLinksH(V, cx.r, out)) return false;
+  for (u64 g = 0; g < 2 * NGr + 1; g++)
+    if (!forkRan[g]) refuse("internal-fork-not-finished");
+  if (atStartH.size() != 2) refuse("plan-link");
+  out.kv_masks = {atStartH[1]};
+  out.kv_pending.clear();
+  out.kv_pending.resize(1);
+  const blk::LinShape &S = V.ch.get(cx.kv_shape);
+  for (u64 g = 0; g < NGr; g++) out.kv_pending[0].push_back(tiePendingH(V, atStartH[1], g, S));
+  return true;
 };

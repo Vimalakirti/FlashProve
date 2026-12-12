@@ -154,6 +154,10 @@ struct AttentionSubProof {
   std::function<void(blk::Plan &, unsigned moment)> rounds;
   u64 nW = 0;
   u32 nClaim = 0;
+  // Sessions (docs/chunked-sessions-design.md, 3.3.2): after run(), the tie's merge onto the
+  // chunk's KV table: its point pt = (ziW | zcW), zgW, the coefficients rho, the merge's output.
+  vector<Ex> tiePt, tieZg, tieRho;
+  WsMerged tieM;
   // The last run's timings. Nothing in verifier/src reads them.
   vector<std::pair<string, double>> times;
   bool holds(const ACall &c, int seg) const { return std::find(c.segs.begin(), c.segs.end(), seg) != c.segs.end(); }
@@ -226,6 +230,8 @@ struct AttentionSubProof {
     msg += 2 + rR + sc3Slots(nvVM(), NP) + sc3Slots(nvVD(), NP) + (rR ? sc3Slots(nvVR(), NP) : 0);
     msg += NP + sc3Slots(nvF(), NP) + sumcheckSlotsDegrees(scdDegrees(), Lam + NP * lI, (int)lI + 1) +
            sc3Slots(nvH(), NP);
+    // Sessions: the 2 Lam tie values and their merge onto the chunk's KV table (3.3.2).
+    if (rR) msg += 2 * Lam + wsForkSlots((int)(lt + c.ldh));
     msg += seam.smallElems();
     nMsg = msg;
     // Count the claims (nLin). Pair b < NP: (layer lam, query head a < HA of each key/value head).
@@ -235,11 +241,11 @@ struct AttentionSubProof {
       // lookup; 6; 7 and 8; 9 (3 claims); one claim for each of the nKFp + 5 SC3s; one for the SCD.
       // With region R: a third value product (its row and 2 NP end values), lI index bits.
       nLin = forestLins(fs) + 3 * nKRp + (6 * nKFp + 2 * sumNp) + (5 + lI + 2 * NP) + 1 + (1 + 4 * NP + 2 * NP * rR) +
-             (4 * NP + Lam + NP * lI) + 3 + (nKFp + 5 + rR + 1);
+             (4 * NP + Lam + NP * lI) + 3 + (nKFp + 5 + rR + 1) + (rR ? 2 * Lam + 1 : 0);
       if (seam.tl.NM != c.NAs + 4) refuse("internal-a-claim-count");
       // lins() takes the number of reads. A table in U3 with a vector of length L on a matrix of m
       // rows has m / L: segH, segO, segQ on ah_g, ao_g, qa_g, and 1 on a part of as_g and on bA_g.
-      const size_t reads = (3 + rR) * c.NAs + (nKFp + 6) * segH + segO + (2 * nKFp + 5 - nFRp) * segQ + 3;
+      const size_t reads = (3 + rR) * c.NAs + (nKFp + 6) * segH + segO + (2 * nKFp + 5 - nFRp + rR) * segQ + 3;
       nLin += seam.tl.lins(reads);
       // The range check's equations have no challenge of their own: they get further powers
       // of the element that batches the claims, so that element's round counts them too.
@@ -251,6 +257,7 @@ struct AttentionSubProof {
     own.e = (unsigned)nvE(), own.value_m = (unsigned)nvVM(), own.value_d = (unsigned)nvVD(),
     own.attained = (unsigned)nvF();
     own.bits = (unsigned)nvH();
+    own.tie = rR ? (unsigned)(2 * Lam) : 0, own.tie_lk = rR ? (unsigned)(lt + c.ldh) : 0;
     rounds = [this](blk::Plan &p, unsigned moment) {
       const string where = "attention " + std::to_string(in.gid);
       if (moment == 0) {
@@ -576,6 +583,19 @@ struct AttentionSubProof {
       for (size_t b = 0; b < NP; b++) WH_[b] = om5[b] * f;
       sc3Row(F, scH, WH_, "h");
     }
+    // Step 7b, sessions (docs/chunked-sessions-design.md, 3.3.2): TIE_(x, lam), x = 0 keys after
+    // RoPE, 1 values, at (zgW; ziW, zcW), slot sTie + x Lam + lam; then their merge onto the chunk's
+    // KV table, whose end value leaves the sub-proof as a pending row on that table.
+    u32 sTie = 0;
+    if (rR) {
+      sTie = send(2 * Lam);
+      vector<u32> sv(2 * Lam);
+      for (u64 a = 0; a < 2 * Lam; a++) sv[a] = sTie + (u32)a;
+      tieM = wsForkMerge(F, tr, slot, lt + ldh, sv, tieRho);
+      tiePt.assign(ziW, ziW + lt);
+      tiePt.insert(tiePt.end(), zcW, zcW + ldh);
+      tieZg.assign(zgW, zgW + lgk);
+    }
     lap("steps 3-7");
     // Step 8. The chain receives the commitment to U3. Its tables (there "parts"), added below:
     // docs/format/11-3-attention-segment.md, "The parts of `U3`".
@@ -690,6 +710,8 @@ struct AttentionSubProof {
         add(iQA, La, lng(zcW, tok(eqTab(vpd.r.data() + lgk, lnT), vpd.r.data() + (vpd.r.size() - lB))), GSq, "qa@VPD");
     const u64 qF = add(iQA, La, lng(rc, eqTab(ri, lt)), GSq, "qa@f-q"),
               qKx = add(iQA, La, lng(rc, eqTab(pj + (lI - lt), lt)), GSq, "qa@f-kx");
+    // Sessions: the tie's table, the chunk's own keys and values at (ziW, zcW).
+    const u64 qTie = rR ? add(iQA, La, lng(zcW, eqTab(ziW, lt)), GSq, "qa@tie") : 0;
     // bA_g's three tables: TB_0, TB_1 and TP (claim 9).
     const u64 tBit[2] = {add(iBA, mb, forestPhiB(g1, cf.lmb, 0), kbA, "bA-bits-0"),
                          add(iBA, mb, forestPhiB(g1, cf.lmb, 1), kbA, "bA-bits-1")};
@@ -1002,6 +1024,14 @@ struct AttentionSubProof {
       forestPlaneLins(
           F, g1, cf.lmb, [&](int e, u64 col) { return U3at(tBit[e], col); },
           [&](u64 col) { return U3at(tPin, col); });
+      if (rR) {
+        F.section("attention: claim 9b: the chunk's own keys and values at the tie's point (3.3.2)");
+        for (u64 x = 0; x < 2; x++)
+          for (u64 lam = 0; lam < Lam; lam++)
+            F.lin(S_(sTie + (u32)(x * Lam + lam)) -
+                  overG(zgW, [&](u64 g) { return XL(qTie, x ? A.atV : A.atK, lam, g, zcW); }));
+        wsForkLin(F, tieM);
+      }
       lap("walk WA1-WA8");
       F.section("attention: claim 10: the smallness test");
       // The range check's claims.
@@ -1011,8 +1041,9 @@ struct AttentionSubProof {
          probability at most about nLin / |E|). It guards hiding; do not remove it: only so can
          cp_verify see an end value sent unmasked. cp_prove tests no finished proof, so whoever hands
          a proof on must have verified it. */
+      // The tie's merged value fv' is the one slot that no claim names (vf_weights_merge.h).
       for (u32 j = 0; j < (u32)nMsg; j++)
-        if (isZ(F.LS[j])) refuse(G_ + "internal-a-free-slot");
+        if (isZ(F.LS[j]) != (rR && j == tieM.sFv)) refuse(G_ + "internal-a-free-slot");
       seam.tl.funsHeld(F, fun); // runs after all claims are listed
     } // ---- the end of the list of claims ----
     // After finish() no claim can be added.

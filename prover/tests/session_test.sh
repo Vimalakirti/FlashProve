@@ -49,6 +49,22 @@ rc=$?
 echo "cp_prove exit $rc"
 grep "^measure: session\|^measure: batch" session/prove.log | sed 's/coins drawn.*//'
 fail=$((rc != 0))
+if grep -q '^lP ' config/policy.txt; then
+  # KV tables (docs/chunked-sessions-design.md, 3.3.2): chunk files and the session's file, checked
+  # together by cp_verify -session, which reads <k>.req, <k>.y, <k>.chunk and `session`.
+  mkdir -p session/check
+  for ((j = 0; j < N; j++)); do
+    cp "session/in/$j.req" "session/check/$j.req"
+    cp "session/out/$j.y" "session/check/$j.y"
+    cp "session/out/$j.proof" "session/check/$j.chunk"
+  done
+  cp session/out/session session/check/session || fail=1
+  "$B/cp_verify" -session config ivk session/check "$N" -id "$id" > session/verify-session.log 2>&1
+  r=$?
+  echo "session of $N chunks: cp_verify -session exit $r, $(tail -n 1 session/verify-session.log)"
+  [ $r = 0 ] || fail=1
+  exit $fail
+fi
 for ((j = 0; j < N; j++)); do
   "$B/cp_verify" config ivk "session/in/$j.req" "session/out/$j.y" "session/out/$j.proof" -id "$id" > "session/verify-$j.log" 2>&1
   r=$?

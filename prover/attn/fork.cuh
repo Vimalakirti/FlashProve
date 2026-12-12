@@ -205,11 +205,15 @@ private:
     AH_LOCALS;
     // SCD (a_scd(), engines.cuh: a sumcheck of varying round degree) needs lt <= ga::SCD_MOST_LT,
     // and its 2 lt + lg challenges must fit A.rps (64 elements). The check below is stricter.
-    static_assert(ga::SCD_MOST_LT >= 14, "the check below admits lt = 14");
-    if (lt > 14 || 2 * lt + lg > 32) {
-      printf("attention: this prover needs lt <= 14 (at most 2^14 tokens) and 2 lt + lg <= 32, where 2^lg is the "
-             "number of key-value heads; this parameter file has lt = %d and lg = %d\n",
-             lt, lg);
+    // With region R (lP > 0) a key position has lI bits (an absolute position), SCD then has
+    // lI + lg + lt rounds and the IX key's factor 2^(16 - lI) needs lI <= 16.
+    static_assert(ga::SCD_MOST_LT >= 16, "the check below admits lI = 16");
+    const int lI = p.lI;
+    if (lt > 14 || lI > 16 || lI < lt || lI + lt + lg > 32) {
+      printf("attention: this prover needs lt <= 14 (at most 2^14 tokens), lt <= lI <= 16 and lI + lt + lg <= 32, "
+             "where 2^lg is the number of key-value heads and lI the bits of a key position; this parameter file has "
+             "lt = %d, lI = %d and lg = %d\n",
+             lt, lI, lg);
       exit(2);
     }
     size_t s = 0;
@@ -338,7 +342,8 @@ private:
     // Offsets of the tables in U3's vector vec3, in this order: as_g, ah_g, ao_g, qa_g, bA_g.
     const size_t oAS = 0, oAH = oAS + A.nAS * A.kAS, oAO = oAH + A.nAH * A.eAH, oQA = oAO + A.nAO * A.eAO,
                  oBA = oQA + A.nQA * A.eQA;
-    const int nKR = (int)A.psKR.size(), nKF = (int)A.psKF.size(), qE = 2 * nKF;
+    const int nKR = (int)A.psKR.size(), nKF = (int)A.psKF.size(), qE = A.qE, lI = p.lI;
+    const bool rR = p.lP != 0;
     auto insOf = [&](const AFront::PS &x) {
       std::vector<int> in;
       for (auto &y : A.P.C[x.ci].pc)
@@ -346,10 +351,11 @@ private:
       std::sort(in.begin(), in.end());
       return in;
     };
-    // as_g's table a (0 TA, 1 TA_VM, 2 TA_VD): plane pl of piece `in`; dg: of the diagonal tiles.
-    auto planeA = [&](int a, bool dg, int pl, int in, const T *eh, Sy w) {
-      const int n0 = dg ? p.nD : p.nM;
-      const size_t b0 = (dg ? (((size_t)(5 * NP)) << p.nM) >> p.lmS : 0) + (((size_t)(pl * NP + in)) << (n0 - p.lmS));
+    // as_g's table a (0 TA, 1 TA_VM, 2 TA_VD, 3 TA_VR): plane pl of piece `in` in region reg (0 M,
+    // 1 D on the diagonal, 2 R the prefix).
+    auto planeA = [&](int a, int reg, int pl, int in, const T *eh, Sy w) {
+      const int n0 = reg == 2 ? p.nR : reg ? p.nD : p.nM;
+      const size_t b0 = A.regBase(reg) + (((size_t)(pl * NP + in)) << (n0 - p.lmS));
       return rng(3, oAS + (size_t)a * A.kAS + b0, 1, (size_t)1 << (n0 - p.lmS), eh, 1, w);
     };
     auto HvalG = [&](int fi, int X, int in, const T *eg, Sy w) {
@@ -361,7 +367,7 @@ private:
     };
     auto ibG = [&](int fi, int in, int kp, const T *eg, Sy w) {
       return rng(3,
-                 oAH + (size_t)fi * A.eAH + (size_t)8 * Lam * H + (size_t)(in / HA) * lt * H + (size_t)kp * H + in % HA,
+                 oAH + (size_t)fi * A.eAH + (size_t)8 * Lam * H + (size_t)(in / HA) * lI * H + (size_t)kp * H + in % HA,
                  HA, G, eg, 1, w);
     };
     auto XLqG = [&](int fi, int X, int lam, int a, const T *eg, const T *hi, Sy w) {
@@ -416,11 +422,11 @@ private:
       AF rhs;
       for (; a < nKR && A.psKR[a].ci == ci; a++) {
         AFront::PS &x = A.psKR[a];
-        const bool dg = x.seg == A_RD;
+        const int reg = AFront::regOf(x.seg);
         auto in = insOf(x);
         for (int pl = 0; pl < 3; pl++) {
           AF f = slot(sl + pl);
-          for (int b = 0; b < x.cnt; b++) f = f - planeA(0, dg, pl, in[b], A.ehAS[a], Sy(x.wp + b));
+          for (int b = 0; b < x.cnt; b++) f = f - planeA(0, reg, pl, in[b], A.ehAS[a], Sy(x.wp + b));
           W.lin(f);
         }
         rhs = rhs + slot(sl) + slot(sl + 1, Sy(h2(20))) + slot(sl + 2, Sy(h2(40)));
@@ -434,13 +440,12 @@ private:
       AF rhs;
       for (; f < nKF && A.psKF[f].ci == ci; f++) {
         AFront::PS &x = A.psKF[f];
-        const bool dg = x.seg == A_FD;
-        const int a = nKR + f, nv = dg ? A.nvFD : A.nvFM;
+        const int reg = AFront::regOf(x.seg), a = nKR + f, nv = A.nvOf(x.seg);
         auto in = insOf(x);
         const T *rr = A.kx[f].rr;
         for (int pl = 0; pl < 5; pl++) {
           AF g = slot(sl + pl);
-          for (int b = 0; b < x.cnt; b++) g = g - planeA(0, dg, pl, in[b], A.ehAS[a], Sy(x.wp + b));
+          for (int b = 0; b < x.cnt; b++) g = g - planeA(0, reg, pl, in[b], A.ehAS[a], Sy(x.wp + b));
           W.lin(g);
         }
         {
@@ -451,8 +456,12 @@ private:
         const Rec R = sc3obj(sl + 7, rr, nv, x.cnt, slot(sl + 6));
         const T *erg = W.eq(rr, lg), *hi = W.eq(rr + nv - ldh, ldh - ls);
         for (int b = 0; b < x.cnt; b++) {
-          W.lin(W.shown(R, 2 * b) - XLqG(2 * f, 0, in[b] / HA, in[b] % HA, erg, hi, Sy()));
-          W.lin(W.shown(R, 2 * b + 1) - XLqG(2 * f + 1, 1, in[b] / HA, 0, erg, hi, Sy()));
+          W.lin(W.shown(R, 2 * b) - XLqG(A.qiQ[f], 0, in[b] / HA, in[b] % HA, erg, hi, Sy()));
+          // FR: the prefix's keys, 0 from p0 on (p0 = 0: all of them); not in qa.
+          if (x.seg == A_FR)
+            W.lin(W.shown(R, 2 * b + 1));
+          else
+            W.lin(W.shown(R, 2 * b + 1) - XLqG(A.qiK[f], 1, in[b] / HA, 0, erg, hi, Sy()));
         }
         rhs = rhs + slot(sl + 5) - slot(sl + 6) - slot(sl) - slot(sl + 1, Sy(hE(256))) + slot(sl + 2, Sy(h2(32))) +
               slot(sl + 3, Sy(h2(33))) + slot(sl + 4, Sy(h2(41)));
@@ -468,7 +477,7 @@ private:
     // (sH2 on) shares WL's channel coordinates and table TO, not its weights or head coordinates.
     const T *egW = W.eq(zgW, lg), *egX = W.eq(zgX, lg), *egH = W.eq(zgH, lg), *hiW = W.eq(zcW, ldh - ls);
     auto inW = insOf(A.psW), inX = insOf(A.psX), inH = insOf(A.psH);
-    const size_t s5 = sl, sIB = s5 + (w4 ? 7 : 5), sH2 = sIB + lt;
+    const size_t s5 = sl, sIB = s5 + (w4 ? 7 : 5), sH2 = sIB + lI;
     {
       AF zc = slot(s5 + 2), rh = slot(s5 + 3), rhp = slot(s5 + 4);
       for (int b = 0; b < A.psW.cnt; b++) {
@@ -490,7 +499,7 @@ private:
         W.lin(rg_);
         W.lin(rgp_);
       }
-      for (int kp = 0; kp < lt; kp++) {
+      for (int kp = 0; kp < lI; kp++) {
         AF a = slot(sIB + kp);
         for (int b = 0; b < A.psX.cnt; b++) a = a - ibG(nKF + 1, inX[b], kp, egX, Sy(A.psX.wp + b));
         W.lin(a);
@@ -520,7 +529,7 @@ private:
         t1 = t1 - slot(s5 + 6, Sy(h2(24)));
       }
       AF kW = t0 + (t1 - t0) * Sy(zsl), kX;
-      for (int kp = 0; kp < lt; kp++) kX = kX - slot(sIB + kp, Sy(h2(kp + 16 - lt)));
+      for (int kp = 0; kp < lI; kp++) kX = kX - slot(sIB + kp, Sy(h2(kp + 16 - lI)));
       if (A.cR == A.cX)
         join(A.cR, kW + kX);
       else {
@@ -554,19 +563,28 @@ private:
         exit(4);
       }
     W.lin(forest_join(A.FO, forest, KF));
-    // The value product: its two sums (s6, s6 + 1: off and on the diagonal) add up to acc + gam Z.
+    // The value product: its sums (s6, s6 + 1, s6 + 2: off the diagonal, on it, over the prefix)
+    // add up to acc + gam Z.
     const size_t s6 = sl;
-    W.lin(slot(s6) + slot(s6 + 1) - slot(s5) - slot(s5 + 2, Sy(A.gam)));
-    sl += 2;
-    for (int dg = 0; dg < 2; dg++) {
-      const int nv = dg ? A.nvD : A.nvM, n0 = dg ? p.nD : p.nM;
-      const T *rr = dg ? A.rrD : A.rrM, *pt = dg ? A.ptD : A.ptM;
+    {
+      AF c6 = slot(s6) + slot(s6 + 1) - slot(s5) - slot(s5 + 2, Sy(A.gam));
+      if (rR) c6 = c6 + slot(s6 + 2);
+      W.lin(c6);
+    }
+    sl += rR ? 3 : 2;
+    for (int dg = 0; dg < (rR ? 3 : 2); dg++) {
+      const int nv = dg == 2 ? A.nvR : dg ? A.nvD : A.nvM, n0 = dg == 2 ? p.nR : dg ? p.nD : p.nM;
+      const T *rr = dg == 2 ? A.rrR : dg ? A.rrD : A.rrM, *pt = dg == 2 ? A.ptR : dg ? A.ptD : A.ptM;
       const Rec R = sc3obj(sl, rr, nv, NP, slot(s6 + dg));
       const T *erg = W.eq(rr, lg), *eh = W.eq(pt, n0 - p.lmS);
       for (int b = 0; b < NP; b++) {
         W.lin(W.shown(R, 2 * b) - planeA(1 + dg, dg, 3, inW[b], eh, Sy()) -
               planeA(1 + dg, dg, 4, inW[b], eh, Sy(hE(256))));
-        W.lin(W.shown(R, 2 * b + 1) - XLqG(qE + 1 + dg, 2, inW[b] / HA, 0, erg, hiW, Sy()));
+        // Region R: gam plus the prefix's values, 0 from p0 on (p0 = 0: all of them); not in qa.
+        if (dg == 2)
+          W.lin(W.shown(R, 2 * b + 1));
+        else
+          W.lin(W.shown(R, 2 * b + 1) - XLqG(qE + 1 + dg, 2, inW[b] / HA, 0, erg, hiW, Sy()));
       }
       sl += AFront::sc3n(nv, NP);
     }
@@ -586,29 +604,35 @@ private:
       // SCD starts from sum_b om4_b B*_b, the B*_b of the SC3 before it: these vectors are not
       // committed. End values: KC_lam (number lam), ix's bits IBP_(b,k) (number Lam + b lt + k).
       // The verifier multiplies out the summand, so the product of lt + 1 factors needs no claim.
+      // Key positions j have lI bits, query positions i lt: lI + lg + lt rounds.
       std::vector<int> degrees;
-      for (int q = 0; q < 2 * lt + lg; q++) degrees.push_back(ga::scd_degree(lt, lg, q));
+      for (int q = 0; q < lI + lg + lt; q++) degrees.push_back(ga::scd_degree(lI, lg, q));
       const Rec RD =
-          W.psc_degrees(degrees, rounds_of(A.rps, 2 * lt + lg), sl, lt + 1, (size_t)Lam + (size_t)NP * lt, nullptr);
+          W.psc_degrees(degrees, rounds_of(A.rps, lI + lg + lt), sl, lI + 1, (size_t)Lam + (size_t)NP * lI, nullptr);
       AF startD;
       for (int in = 0; in < NP; in++) startD = startD + W.shown(RF, 2 * in + 1) * Sy(A.om4 + in);
       W.row(RD, startD);
-      const T *epg = W.eq(A.rps + lt, lg);
-      for (int lam = 0; lam < Lam; lam++) W.lin(W.shown(RD, lam) - XLqG(qE + 4, 1, lam, 0, epg, hiF, Sy()));
+      // KC at pj is the chunk's own keys times eq(pj_hi, p0 / T) (ownJ), plus earlier chunks'.
+      const T *epg = W.eq(A.rps + lI, lg);
+      for (int lam = 0; lam < Lam; lam++)
+        W.lin(W.shown(RD, lam) - XLqG(qE + 4, 1, lam, 0, epg, hiF, Sy(A.ownJ)));
       for (int in = 0; in < NP; in++)
-        for (int kp = 0; kp < lt; kp++) W.lin(W.shown(RD, Lam + in * lt + kp) - ibG(nKF + 4, in, kp, epg, Sy()));
-      sl += a_scd_nout(lt, lg, Lam, NP);
+        for (int kp = 0; kp < lI; kp++) W.lin(W.shown(RD, Lam + in * lI + kp) - ibG(nKF + 4, in, kp, epg, Sy()));
+      sl += a_scd_nout(lI, lg, Lam, NP, lt);
       const T *rg2 = A.rrH + lt, *rk = rg2 + lg;
       const Rec RH = sc3obj(sl, A.rrH, A.nvH, NP, AF());
       const T *erg2 = W.eq(rg2, lg), *erk = W.eq(rk, 4);
       for (int in = 0; in < NP; in++) {
         W.lin(W.shown(RH, 2 * in + 1) - W.shown(RH, 2 * in));
         AF a = W.shown(RH, 2 * in);
-        for (int kp = 0; kp < lt; kp++) a = a - ibG(nKF + 5, in, kp, erg2, Sy(erk + kp));
+        for (int kp = 0; kp < lI; kp++) a = a - ibG(nKF + 5, in, kp, erg2, Sy(erk + kp));
         W.lin(a);
       }
       sl += AFront::sc3n(A.nvH, NP);
     }
+    // Sessions (docs/chunked-sessions-design.md, 3.3.2): the tie's 2 Lam values, then its merge.
+    const size_t sTie = sl, sTieM = sl + 2 * (size_t)Lam;
+    if (rR) sl += 2 * (size_t)Lam + CSumcheck::slots(A.tieLk(), 1, 1);
     if (sl != slCl + A.nSend) {
       printf("attention: internal error: the walk reads %zu slots for the claims A-3 to A-8, but steps 6 to 22 send "
              "%zu\n",
@@ -617,6 +641,18 @@ private:
     }
     // The forest's three claims on its multiplicity planes, read from bA_g's tables TB_0, TB_1, TP.
     walk_forest_planes(W, A.FO, forest, 3, oBA, oBA + A.kB, oBA + 2 * A.kB, p.lmb);
+    if (rR) {
+      // Claim 9b: TIE_(x, lam) is the chunk's own k (x = 0) or v (x = 1) at (zgW; ziW, zcW), read
+      // from qa's table qTie (qE + 5). Then the merge's row: it starts from sum_a rho_a TIE_a; its
+      // end value leaves the sub-proof as a pending row on the chunk's KV table.
+      for (int x = 0; x < 2; x++)
+        for (int lam = 0; lam < Lam; lam++)
+          W.lin(slot(sTie + (size_t)x * Lam + lam) - XLqG(qE + 5, 1 + x, lam, 0, egW, hiW, Sy()));
+      std::vector<const T *> rm(A.tieLk());
+      for (int j = 0; j < A.tieLk(); j++) rm[j] = A.tieRm + j;
+      const Rec M = W.psc(1, rm, sTieM, 1, 1, nullptr);
+      W.row(M, rng(0, sTie, 1, 2 * (size_t)Lam, A.tieRho));
+    }
     // The tables for the range check's reads (hw::TableRead), in vec3's order.
     std::vector<TableRead> HFUN;
     {
@@ -684,9 +720,11 @@ public:
     blk::AttentionRounds x;
     x.lt = (unsigned)A.P.p.lt, x.lgk = (unsigned)A.P.p.lgk, x.pairs = (unsigned)A.NI, x.Lam = (unsigned)A.P.p.Lam;
     x.plane_messages = (unsigned)A.psKR.size();
-    for (const auto &s : A.psKF) x.score.push_back({(unsigned)(s.seg == A_FD ? A.nvFD : A.nvFM), (unsigned)s.cnt});
+    for (const auto &s : A.psKF) x.score.push_back({(unsigned)A.nvOf(s.seg), (unsigned)s.cnt});
     x.e = (unsigned)A.nvE, x.value_m = (unsigned)A.nvM, x.value_d = (unsigned)A.nvD, x.attained = (unsigned)A.nvF;
     x.bits = (unsigned)A.nvH;
+    x.lI = (unsigned)A.P.p.lI, x.value_r = A.P.p.lP ? (unsigned)A.nvR : 0;
+    x.tie = A.P.p.lP ? 2u * (unsigned)A.P.p.Lam : 0, x.tie_lk = A.P.p.lP ? (unsigned)A.tieLk() : 0;
     // The powers of the last round's challenge batch W's claims, then the range check's equations.
     // HT.leads: one entry per matrix (a claim ties Z to its cells), one per table and run of rows.
     x.rows = W.nclaim + HT.equations(HT.leads.size() - (size_t)HT.NM);

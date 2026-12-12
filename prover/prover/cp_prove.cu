@@ -24,6 +24,7 @@
 #include "prover/header.cuh"
 #include "prover/layer_prove.cuh"
 #include "prover/request_member.cuh"
+#include "prover/session_kv.cuh"
 #include "prover/request.cuh"
 #include "prover/in_step.cuh"
 #include "prover/wave_order.cuh"

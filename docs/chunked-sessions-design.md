@@ -163,6 +163,35 @@ one of 11.3.
 - **Bounds.** Keys per query up to PR + T: the softmax remainder and N5, N6, N9 use PR + T in
   place of T; lI + S + 1 <= 24.
 
+### 3.3.2 The chunk's own KV table and the tie (protocol, milestone 5b)
+
+- **KV table k (chunk k's).** A matrix of 2 L G rows and 2^(lt + ldh) columns. Row (x, l, hk) =
+  (x L + l) G + hk: x = 0 for the keys after RoPE (kx, as qa holds them), x = 1 for the values v;
+  l the layer (l = g Lam + lam in layer group g); hk the key-value head. Column (i, ch) = i 2^ldh + ch:
+  i the chunk's position (0 .. T - 1, absolute position p0 + i), ch the channel (dh = 2^ldh). An entry
+  is the value as an integer (the limbs combined: c0 + 256 c1), in F. The table is a committed
+  table (`Index`) with the weight table's rate and random tail (`kv_sized`, blocks/frame/session_kv.h).
+- **Tie, per attention segment of layer group g (lP > 0 only).** After row 6's SC3 of Z o (so ziW,
+  zcW are fixed), the segment sends 2 Lam values TIE_(x, lam), masked as other scalars:
+  TIE_(x, lam) = sum over hk of eq(zgW, hk) X_(x, lam, hk)(ziW, zcW), X = kx or v. Claims (in the claim
+  list after claim 9, before the smallness test): TIE_(x, lam) = OG(zgW; XL(qTie; X; lam, hk; zcW)),
+  with a new `qa` table qTie = lng(zcW, EQ(ziW)) of `U3`, the last of `qa`'s tables.
+- **Merge onto table k.** A merge as `wsForkMerge` (lk = lt + ldh rounds) of the 2 Lam values TIE,
+  coefficients rho (one challenge's powers), column point (ziW | zcW) for every value. Its end value
+  is sent as fv + beta c, c the next entry of KV table k's index-mask message. The pending row on
+  table k: Gamma(x, g Lam + lam, hk) = rho_(x, lam) eq((ziW | zcW), rm) eq(zgW, hk), 0 on the other
+  rows; psi = rm; target fv + beta c. So every attention segment leaves one row on its chunk's
+  table, NGr rows per chunk; a session's last row count is `claims` = NGr (KvMatrix::claims).
+- **What this proves.** The LIN test on table k at the close holds the merged value to the table, so
+  table k's entries agree with the chunk's own kx and v (in qa) at a random point per group, which by
+  Schwartz-Zippel fixes the whole table (all layers of all groups, both kinds), up to the soundness
+  of the merges and of LIN. Later chunks (p0 > 0, milestone 5c-2) read table k through claims on it.
+- **Files.** A chunk's file and the session's file as `session_kv.h` gives them. `cp_prove -session`
+  writes chunk k's proof file (tag `CPCK`) to `out/<k>.proof` and the session's file to `out/session`
+  at the close; `cp_verify -session CONFIG IVK <dir> J` reads `<k>.req`, `<k>.y` and `<k>.chunk` (the
+  proof file, renamed) for k < J, and `session`, and checks them with `check_session`. A session's
+  chunk k stands at place k of the weight table's binding tree too (`BatchOpening::put_at`).
+
 ### 3.4 Streaming
 
 - `cp_prove` takes a session's chunks as they come (spool or `/dev/shm`), proves chunk j while the
@@ -212,6 +241,7 @@ over a prefix, in prover, verifier and format alike.
 | `exr 2`: per request the set S of routed experts, sent as plain scalars of each layer segment (`LamM*NE` bits); one hidden zero equation sel_e(rt)(1 - b_e) = 0 per expert; the routed claims' expert factor is zero off S; row passes and their tables only over S | prover `head/stack.cuh` (kS_sparse_bits, kS_maskS, kS_facA), `prover/layer_walk.cuh`, `prover/layer_prove.cuh`, `weights_blocks/block_weights.cuh`; verifier `vf_layers_check.inc`, `vf_layers_plan.inc`, `vf_segments.inc`; frame `blocks/frame/configure.h` (other links may carry plain scalars) | `examples/target_small_f2_exr2`, `target_small_f2_ne256_exr2`: YES; `prover/tests/exr2_sparse_test.sh`: the honest proof is accepted, a proof whose S leaves out an expert in use (test hook `FP_TEST_DROP_EXPERT`) is refused |
 | KV tables settled at the close (library, phase 3's first step): each chunk k commits a table of keys and values before its first chain and leaves pending claims on tables 0 .. k, each table's claims masked by an index-mask message of their own; at the close each table gets one LIN shared chain over the chunks that read it (one-time test, batch scopes, fold point shared by up to `slots` members), and each chunk's second chain runs LIN's second part on the weight table and on its tables; every chunk stands at place k of every binding tree | `blocks/frame/session_kv.h` (`configure_session`, `bind_chunk`, `check_session`), `blocks/numbers/blocks.h` (`size_session_table`), `blocks/frame/lin_frame.h` (`LinLines::batch_scopes`), `blocks/iop/req.h` (`ReqSizes::at_start_each`) | `blocks/frame/tests/session_kv_test.cpp` (toy sizes, CPU): 3 chunks accepted; refused: a chunk that reads values not in an earlier chunk's table or its own, another session's chunk or session file, chunks in another order, a missing last chunk, damage to both kinds of file |
 | `cp_prove -session -batch N` with `-in`, `-out`: a session is one batch keyed before any chunk exists (key list "a session", every slot "no request"); chunk j is `<j>.req`, proved (first chain) as soon as it appears; the file `close` starts the shared chain and the second chains | `prover/service.cuh` (prove_the_batch), `prover/isk.cuh`, `prover/spool.h` (read_chunk), `common/coin_keys.h` and `second_writing/schedule_keys.h` (both forms of the key list) | `prover/tests/session_test.sh`: 4 chunks on the small exr 2 kit and 8 on the 256-expert kit, every proof YES with the unchanged `cp_verify` |
+| A chunk's own KV table and the tie (milestones 5b and 5c-1; p0 = 0): with the line `lP`, `cp_prove -session` runs each chunk's forward pass once before its first chain (`session_kv_table`), commits its keys and values as table k, and each attention sub-proof ties its region R's keys and values to that table by one pending row per layer group (`TIE`, format 11.3); chunk k stands at place k of every binding tree; the close runs the KV tables' shared chains and writes `out/session`; `cp_verify -session CONFIG IVK DIR J` checks the chunks and the session's file together | prover `prover/prover/session_kv.cuh`, `attn/tie.cuh`, `blocks/frame/session_kv_cpu.h`; verifier `cp_verify.cpp` (`-session`), `vf_segments.inc` (`runChunkLinksH`, `tiePendingH`) | `prover/tests/session_test.sh` on `prover/examples/target_small_f2_exr2_lp8` (A100, 2 chunks): `YES`; refused: a bit flipped in either chunk's proof file or the session's file, the chunks swapped, a changed y, a session cut to its first chunk. Costs there: the KV table's commit 25 s per chunk and the close 575 s, both on the CPU (the table borrows the weight table's random tail of 65535 per row and its rate), the first thing to speed up |
 
 Not done, and what it takes:
 

@@ -28,10 +28,12 @@ using namespace blk;
 
 
 static const u64 KV_CLAIMS = 2;
+// PREFIX: the claims on each earlier table; 0, a second run: each chunk reads its own table only.
+static u64 PREFIX = KV_CLAIMS;
 static KvShapes toy_kv(const std::vector<std::string> &, const Parameters &) {
   KvShapes k;
-  k.m = KvMatrix{6, 8, KV_CLAIMS};
-  k.after_links = [](Plan &p, unsigned chunk) { plan_scalars(p, "the targets of the rows on keys and values", "stand-in", (chunk + 1) * KV_CLAIMS); };
+  k.m = KvMatrix{6, 8, KV_CLAIMS, PREFIX};
+  k.after_links = [](Plan &p, unsigned chunk) { plan_scalars(p, "the targets of the rows on keys and values", "stand-in", (PREFIX ? chunk + 1 : 1) * KV_CLAIMS); };
   return k;
 }
 
@@ -147,16 +149,17 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
       r.ch->send(row.target);
       rows.push_back(std::move(row));
     }
+    const unsigned t0 = kv_first_read(c.kv().m, k);
     std::vector<std::vector<TensorRow>> kv_rows(k + 1);
     std::vector<LinMatrix> read(KM.begin(), KM.end());  // the matrices as chunk k reads them
     if (k == 2 && lie >= 0) read[lie].a[0] += F::one();
-    for (unsigned t = 0; t <= k; t++)
+    for (unsigned t = t0; t <= k; t++)
       for (u64 j = 0; j < KV_CLAIMS; j++) {
         TensorRow row = member_row_form(K, seed_of(requests[k]) + 31 * t, 1, j);
         LinClaim f;
         f.g = row.g;
         const std::vector<E> wj = lin_w(K, f, read[t]);
-        MaskSlot slot = P.st.masks(starts[1 + t]).take();
+        MaskSlot slot = P.st.masks(starts[1 + t - t0]).take();
         row.target = mle_eval(wj.data(), wj.size(), row.psi.data(), K.k_col()) + P.mask_value(slot);
         row.masks.push_back({std::move(slot), E::one()});
         r.ch->send(row.target);
@@ -164,14 +167,14 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
       }
     HeavyCpu heavy(S, M);
     r.lin = member_first_prove(P, r.x.r.lin, starts[0], std::move(rows), heavy);
-    for (unsigned t = 0; t <= k; t++) {
+    for (unsigned t = t0; t <= k; t++) {
       HeavyCpu kv_heavy(K, read[t]);
-      r.kv_lin.push_back(member_first_prove(P, r.x.kv[t], starts[1 + t], std::move(kv_rows[t]), kv_heavy));
+      r.kv_lin.push_back(member_first_prove(P, r.x.kv[t - t0], starts[1 + t - t0], std::move(kv_rows[t]), kv_heavy));
     }
     BLK_REQUIRE(r.ch->seal(R_SEAL, r.seal), "a prover's channel does not refuse");
     r.ch->finish_inside_a_file();
     binding.put(k, r.seal.digest());
-    for (unsigned t = 0; t <= k; t++) kv_binding[t]->put(k, r.seal.digest());
+    for (unsigned t = t0; t <= k; t++) kv_binding[t]->put(k, r.seal.digest());
   }
   // The close: the weight table's shared chain, then each KV table's.
   Writer shared_bytes;
@@ -210,24 +213,25 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
   out.session_file = sfile.bytes();
   for (unsigned k = 0; k < J; k++) {
     Chunk &r = ch[k];
+    const unsigned t0 = kv_first_read(c.kv().m, k);
     std::vector<Sealed> kv_seals;
-    for (unsigned t = 0; t <= k; t++) kv_seals.push_back(ks[t].seal);
+    for (unsigned t = t0; t <= k; t++) kv_seals.push_back(ks[t].seal);
     Binder b(LABEL_CHUNK_SECOND_CHAIN, c.chunk(k).second);
     bind_chunk_second(b, c, r.seal, shared_seal, kv_seals);
     ProverRounds chn(b, toy_random_bytes(coin_seed + 200 + k), r.second);
     ProverContext P = lin_go_on(std::move(*r.P), chn);
     const LinSecond second = lin_second_prove(P, r.x.r.lin, r.lin, shared_P, shared);
     lin_second_tests_prove(P, r.x.r.lin, r.lin, second);
-    for (unsigned t = 0; t <= k; t++) {
-      const LinSecond s2 = lin_second_prove(P, r.x.kv[t], r.kv_lin[t], *ks[t].P, ks[t].shared);
-      lin_second_tests_prove(P, r.x.kv[t], r.kv_lin[t], s2);
+    for (unsigned t = t0; t <= k; t++) {
+      const LinSecond s2 = lin_second_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], *ks[t].P, ks[t].shared);
+      lin_second_tests_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], s2);
     }
     chn.finish();
     P.st.require_all_tested();
     Writer place, file;
     binding.write_path(place, k);
     Writer kv_places;
-    for (unsigned t = 0; t <= k; t++) kv_binding[t]->write_path(kv_places, k);
+    for (unsigned t = t0; t <= k; t++) kv_binding[t]->write_path(kv_places, k);
     for (const std::vector<u8> &part : {r.head_and_name.bytes(), r.first.bytes(), place.bytes(), shared_bytes.bytes(), kv_places.bytes(), r.second.bytes()})
       file.put_bytes(part.data(), part.size());
     out.files.push_back(file.bytes());
@@ -272,20 +276,61 @@ static bool toy_kv_links(VerifierContext &V, const ChunkPublic &cx, unsigned k, 
     out.pending.push_back(std::move(row));
   }
   const LinShape &K = ch.get(cx.kv_shape);
-  out.kv_pending.resize(k + 1);
-  for (unsigned t = 0; t <= k; t++) {
-    out.kv_masks.push_back(frame.at_start()[1 + t]);
-    for (u64 j = 0; j < ch.get(cx.kv_claims); j++) {
+  const unsigned t0 = ch.get(cx.kv_prefix_claims) ? 0 : k;
+  out.kv_pending.resize(k + 1 - t0);
+  for (unsigned t = t0; t <= k; t++) {
+    out.kv_masks.push_back(frame.at_start()[1 + t - t0]);
+    for (u64 j = 0; j < (t == k ? ch.get(cx.kv_claims) : ch.get(cx.kv_prefix_claims)); j++) {
       TensorRow row = member_row_form(K, seed + 31 * t, 1, j);
       if (!ch.recv(row.target)) return false;
-      row.masks.push_back({V.st.masks(out.kv_masks[t]).take(), E::one()});
-      out.kv_pending[t].push_back(std::move(row));
+      row.masks.push_back({V.st.masks(out.kv_masks[t - t0]).take(), E::one()});
+      out.kv_pending[t - t0].push_back(std::move(row));
     }
   }
   return true;
 }
 
+static int run_all();
+// Own tables only (PREFIX = 0): an honest session is accepted, and a lie on chunk 2's own table is
+// refused. The checks of the full run below are not repeated.
+static int own_only() {
+  PREFIX = 0;
+  std::string text = toy_file();
+  const size_t at = text.find("\nslots 2\n");
+  text.replace(at, 9, "\nslots 4\n");
+  const SessionConfigured c = configure_session({text, toy_model()}, toy_shapes, toy_kv);
+  if (!c.refused().empty()) return std::printf("FAILED (own tables only): %s\n", c.refused().c_str()), 1;
+  const Configured &w = c.base();
+  const LinMatrix M = lin_matrix(w.fixed().lin, 11);
+  TestCoins commit_coins(21);
+  IndexCpu index(w.fixed().lin.fold.index, lin_table_rows(w.fixed().lin, M), commit_coins, w.fixed().configuration);
+  const IndexKey key = index.key();
+  const IndexName table{key.commitment(), key.rec};
+  const TestedTable tested = on_a_tests_word(w, key);
+  const std::vector<std::vector<u8>> requests = {{1, 2, 3}, {4, 5}, {6, 7, 8, 9}};
+  const std::vector<E> replies = {E::from(from_u64(11)), E::from(from_u64(12)), E::from(from_u64(13))};
+  const Session s = prove_session(c, index, table, M, 3, requests, replies, 61);
+  std::vector<ChunkInput> in;
+  for (size_t i = 0; i < 3; i++) in.push_back(ChunkInput{requests[i], requests[i], replies[i], &s.files[i]});
+  const char *why = nullptr;
+  int bad = 0;
+  CHECK(check_session(c, tested, 3, in, s.session_file, toy_kv_links, nullptr, why, &bad) != ProofVerdict::NO, "own tables only: an honest session is refused");
+  if (why) std::printf("why: %s (chunk %d)\n", why, bad);
+  const Session l = prove_session(c, index, table, M, 3, requests, replies, 61, 2);
+  std::vector<ChunkInput> in2;
+  for (size_t i = 0; i < 3; i++) in2.push_back(ChunkInput{requests[i], requests[i], replies[i], &l.files[i]});
+  CHECK(check_session(c, tested, 3, in2, l.session_file, toy_kv_links, nullptr, why, &bad) == ProofVerdict::NO && bad == 2, "own tables only: a false value on the own table is accepted");
+  std::printf("own tables only: honest accepted; a false value on chunk 2's own table refused at chunk %d: %s\n", bad, why ? why : "");
+  PREFIX = KV_CLAIMS;
+  return failures != 0;
+}
+
 int main() {
+  if (own_only()) return std::printf("FAILED\n"), 1;
+  return run_all();
+}
+
+static int run_all() {
   std::string text = toy_file();  // with 4 slots: a session of 1 to 4 chunks; this test proves 3
   const size_t at = text.find("\nslots 2\n");
   CHECK(at != std::string::npos, "the toy file has another line for its slots");

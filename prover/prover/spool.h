@@ -1407,6 +1407,27 @@ private:
     why = what;
     return false;
   }
+public:
+  // A session with KV tables (prover/prover/session_kv.cuh): writes the session's file to the -out
+  // folder as `session`, under a temporary name first, which it then renames; replaces nothing.
+  bool write_session_file(const std::vector<unsigned char> &bytes) {
+    std::lock_guard<std::mutex> lock(guard);
+    const int fd = openat(out, "session.part", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return fault("the session's file cannot be created in the -out folder");
+    size_t left = bytes.size();
+    const char *p = (const char *)bytes.data();
+    while (left) {
+      const ssize_t n = write(fd, p, left);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      p += n, left -= (size_t)n;
+    }
+    const bool good = !left && !fsync(fd);
+    if (close(fd) || !good) return fault("the session's file cannot be written");
+    if (renameat(out, "session.part", out, "session")) return fault("the session's file cannot be named");
+    return true;
+  }
+private:
   // "<id>.req" -> "<id>", or "" if the name is not a request's. An id is 64 lower-case hex digits.
   static std::string id_of(const std::string &name) {
     if (name.size() != 68 || name.compare(64, 4, ".req")) return "";

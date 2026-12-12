@@ -214,7 +214,10 @@ inline void Prover::seat_ends(Slot &s, int place) {
   finish_request(s);
   stage_clock.at(StageClock::Turns);
   leave_the_seat(s);
-  opening_of_the_batch->order->put(s.part);
+  if (session_frame)
+    opening_of_the_batch->order->put_at(s.part, (blk::u64)s.part.chunk); // chunk k at place k (session_kv.cuh)
+  else
+    opening_of_the_batch->order->put(s.part);
 }
 
 // Call it when every slot of a batch pass has ended.

@@ -55,6 +55,9 @@ struct AttentionRounds {
   // index ib and the SCD's rounds, query rows padded to 2^lI); 0 means lt. value_r: the variables
   // of the value product's third sumcheck, over region R; 0 without region R.
   unsigned lI = 0, value_r = 0;
+  // Sessions (3.3.2): tie, the values that tie the chunk's own keys and values to its KV table (2
+  // Lam; 0 without region R); tie_lk, the merge's rounds, the KV table's column bits lt + ldh.
+  unsigned tie = 0, tie_lk = 0;
   unsigned pairs = 0, Lam = 0; // NP = Lam * HA, and Lam
   unsigned plane_messages = 0; // lookup segments RM, RD present in calls of kind KR; 3 scalars each
   // For each lookup segment FM, FD that is present, in the order of the calls: (variables, pieces).
@@ -134,6 +137,15 @@ inline void plan_attention_own(Plan &p, const std::string &where, const Attentio
   plan_psc(p, where + ", the key at the index", attention_scd(lI, x.lgk, x.pairs, x.Lam, x.lt));
   plan_bat_sigma(p, where + ", index bits", x.pairs);
   plan_psc(p, where + ", index bits", attention_sc3(x.bits, x.pairs));
+  if (x.tie) {
+    // The chunk's own keys and values at (ziW, zcW), then their merge onto the chunk's KV table,
+    // as the head's merge onto the weight table (prover/head/plan_rounds.h, plan_head_end()).
+    plan_scalars(p, "keys and values at the tie's point", where, x.tie);
+    plan_bat_sigma(p, where + ", merge of the ties", x.tie);
+    PscSize merge;
+    merge.degree.assign(x.tie_lk, 3), merge.degree_Y = 1, merge.values = 1;
+    plan_psc(p, where + ", merge of the ties", merge);
+  }
 }
 // After the sub-proof's last message.
 inline void plan_attention_end(Plan &p, const std::string &where, const AttentionRounds &x) {

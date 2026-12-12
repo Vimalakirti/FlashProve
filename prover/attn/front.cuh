@@ -14,6 +14,8 @@
 #include "attn/engines.cuh"
 #include "attn/forward.cuh"
 #include "attn/close.cuh"
+#include "head/claims_lib.cuh"
+#include "attn/tie.cuh"
 #include "hiding/late.cuh"
 #include "hiding/forest.cuh"
 #include "hiding/walk_calls.cuh"
@@ -107,6 +109,31 @@ struct AFront {
   // keys are not in qa). Then from qE on: o, the value products' (M, D), q and k at the index.
   std::vector<int> qiQ, qiK;
   int qE = 0;
+  // Sessions (docs/chunked-sessions-design.md, 3.3.2; lP > 0 only): the tie of the chunk's own
+  // keys and values to its KV table. tie: the 2 Lam values; tieRho, tieRm, tieBeta: the merge's
+  // coefficients, point (lt + ldh challenges, the highest column bit first) and challenge in Y;
+  // tieFv: its end value fv; tieC: the mask entry c (of the KV table's index-mask message), which
+  // tieMaskEntry fetches to GPU memory. qa's table qE + 5 is the tie's (qTie).
+  T *tie = nullptr, *tieRho = nullptr, *tieRm = nullptr, *tieBeta = nullptr, *tieFv = nullptr, *tieC = nullptr,
+    *tieEp = nullptr, *tieT = nullptr, *tieKa = nullptr, *tieOne = nullptr, *tieBk = nullptr;
+  CSumcheck tieSC;
+  std::function<void(T *)> tieMaskEntry;
+  // What the request's end (prover/prover/request_member.cuh) needs of the tie for its row on the
+  // KV table, copied to the host right after the merge, before a later turn wipes the GPU's copies:
+  // rho (2 Lam), eq(zg, hk) for hk < G, rm (lk, the highest column bit first), eq(pt, rm) (ka),
+  // beta, fv and c. fv is a hidden value; the reader zeroes tieH after use.
+  struct TieHost {
+    std::vector<T> rho, eg, rm;
+    T ka{}, beta{}, fv{}, c{};
+    void wipe() {
+      for (std::vector<T> *v : {&rho, &eg, &rm}) {
+        if (!v->empty()) explicit_bzero(v->data(), v->size() * sizeof(T));
+        v->clear();
+      }
+      explicit_bzero(&ka, sizeof ka), explicit_bzero(&beta, sizeof beta), explicit_bzero(&fv, sizeof fv), explicit_bzero(&c, sizeof c);
+    }
+  } tieH;
+  int tieLk() const { return P.p.lt + P.p.ldh; }
   std::vector<PS *> asp;         // psKR, then psKF
   PS psW, psX, psH;              // the units of WL, IX and WH
   int cR = -1, cX = -1, cH = -1; // their calls
@@ -375,12 +402,13 @@ struct AFront {
       qiQ.push_back(qE++);
       qiK.push_back(s.seg == A_FR ? -1 : qE++);
     }
-    nQA = qE + 5;
+    nQA = qE + 5 + (p.lP ? 1 : 0);
     nSend = 3 * psKR.size();
     for (auto &s : psKF) nSend += 7 + sc3n(nvOf(s.seg), s.cnt);
     nSend += 5 + p.lI + 2 + (p.wd == 4 ? 4 : 0) + sc3n(nvE, NI) + 2 + sc3n(nvM, NI) + sc3n(nvD, NI) + NI +
              sc3n(nvF, NI) + a_scd_nout(p.lI, lg, Lam, NI, lt) + sc3n(nvH, NI);
     if (p.lP) nSend += 1 + sc3n(nvR, NI);
+    if (p.lP) nSend += 2 * (size_t)Lam + CSumcheck::slots(lt + ldh, 1, 1); // the tie and its merge
     const size_t nBig = (size_t)NI << std::max(std::max(std::max(nvF, nvFM), std::max(nvM, nvH)), std::max(nvFR, nvR));
     {
       hz::Late late; // AA and BA are first used after `hz::late_hook`
@@ -487,6 +515,19 @@ struct AFront {
       AVR = dalA<T>((size_t)NI << nvR);
     }
     if (p.lP) {
+      const size_t K = (size_t)p.T * p.dh;
+      tie = dalA<T>(2 * (size_t)p.Lam);
+      tieRho = dalA<T>(2 * (size_t)p.Lam);
+      tieRm = dalA<T>(64);
+      tieBeta = dalA<T>(1);
+      tieFv = dalA<T>(1);
+      tieC = dalA<T>(1);
+      tieKa = dalA<T>(1);
+      tieOne = dalA<T>(1);
+      tieEp = dalA<T>(K);
+      tieT = dalA<T>(K);
+      tieBk = dalA<T>((size_t)p.Lam * p.G * p.T);
+      tieSC.setup();
       W0VR = dalA<T>((size_t)p.G * p.nT * p.nTP);
       wvR = dalA<T>((size_t)p.nT * p.nTP);
       h4R = dalA<T>(4);
@@ -782,6 +823,7 @@ struct AFront {
     wait(sx, rec(s0));
     a_eq(rrE + lg, lt, phiAH[nKF + 2], sx);
     O.add(loW, ls, phiAH[nKF + 2], lt, phiQA[qE]);
+    if (rR) O.add(loW, ls, eiW, lt, phiQA[qE + 5]); // qTie: the chunk's own keys and values at (ziW, zcW)
     O.run(sx);
     k_drawA<<<1, 1>>>(tr, Round::BAT_SIGMA, gam, 1);
     wait(s0, evV);
@@ -875,6 +917,42 @@ struct AFront {
       a_s3_run(sH, nvH, 0, NI, om5, W0H, wk, h4H, tr, o_, rrH, As, Bs, nws(), s0, e0);
       o_ += sc3n(nvH, NI);
       a_eq(rrH, lt, phiAH[nKF + 5]);
+      if (rR) {
+        // The tie (docs/chunked-sessions-design.md, 3.3.2): TIE, then its merge onto the chunk's
+        // KV table, whose end value goes out as fv + beta c with c from that table's index-mask
+        // message. n2b holds v contracted with ecW; tieBk the same for k.
+        const int lk = tieLk();
+        const size_t K = (size_t)1 << lk;
+        if (K != (size_t)Tn * dh) {
+          printf("attention: internal error: the tie's columns are not T dh\n");
+          exit(4);
+        }
+        gc::k_dotc<<<nbk((size_t)Lam * p.G * Tn * 8, 256, 4096), 256, smC>>>(p, k, ecW, tieBk, Tn);
+        k_tie_values<<<2 * Lam, 256>>>(p, tieBk, n2b, egW, eiW, tie);
+        sendl({{tie, 2 * Lam, nullptr, 0}});
+        kG_rho<<<1, 1>>>(tr, tieRho, 2 * Lam);
+        k_tie_table<<<nbk(K), 256>>>(p, k, v, egW, eiW, ecW, tieRho, tieEp, tieT);
+        k_tie_one<<<1, 1>>>(tieOne);
+        if (!tieMaskEntry) {
+          printf("attention: internal error: no source for the tie's mask entry\n");
+          exit(4);
+        }
+        tieMaskEntry(tieC);
+        tieSC.run(1, lk, K, tieEp, tieT, nullptr, tr, o_, tieRm, 1);
+        kG_fin<<<1, 1>>>(1, K, tieEp, tieT, tieOne, tieKa, tieFv);
+        kG_merge_end<<<1, 1>>>(tr, tieFv, tieC, tieBeta);
+        CK(cudaGetLastError());
+        o_ += CSumcheck::slots(lk, 1, 1);
+        CK(cudaDeviceSynchronize());
+        tieH.rho.resize(2 * (size_t)Lam), tieH.eg.resize((size_t)p.G), tieH.rm.resize((size_t)lk);
+        CK(cudaMemcpy(tieH.rho.data(), tieRho, tieH.rho.size() * sizeof(T), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(tieH.eg.data(), egW, tieH.eg.size() * sizeof(T), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(tieH.rm.data(), tieRm, tieH.rm.size() * sizeof(T), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&tieH.ka, tieKa, sizeof(T), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&tieH.beta, tieBeta, sizeof(T), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&tieH.fv, tieFv, sizeof(T), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&tieH.c, tieC, sizeof(T), cudaMemcpyDeviceToHost));
+      }
     }
     wait(s0, rec(sx));
     {

@@ -81,6 +81,15 @@ inline blk::Shapes Prover::chain_shapes(const std::vector<std::string> &files, c
   return s;
 }
 
+// The KV matrix of a session's chunk (prover/prover/session_kv.cuh), for configure_session(), which
+// takes a plain function. Set by chain_make() before that call.
+static blk::KvMatrix session_kv_matrix;
+static blk::KvShapes session_kv_of(const std::vector<std::string> &, const blk::Parameters &) {
+  blk::KvShapes k;
+  k.m = session_kv_matrix;
+  if (!k.m.rows) k.refused = "keys and values: no matrix";
+  return k;
+}
 // Call after setup_opening() and all sub-proofs' set-ups. It completes `chain.plan`, makes `frame`
 // and one ChainRun per -in-step request. Returns 0 or 2 (files rejected).
 inline int Prover::chain_make() {
@@ -149,9 +158,35 @@ inline int Prover::chain_make() {
     printf(labelled ? "policy: %s\n" : "policy: plan-words: %s\n", frame->refused().c_str());
     return 2;
   }
+  // A line lP: the attention sub-proofs tie their keys and values to a KV table of the chunk's own,
+  // which only a session has (prover/prover/session_kv.cuh).
+  if (policy.value("lP")) {
+    if (!args.session) {
+      printf("policy: the line lP needs -session: the attention sub-proofs tie their keys and values to a session's KV tables\n");
+      return 2;
+    }
+    session_kv_matrix = blk::KvMatrix{(blk::u64)2 * NGr * Lam * Gk, (unsigned)(lt + ldh), (blk::u64)NGr, 0};
+    chain_shapes_from = this;
+    session_frame = std::make_unique<blk::SessionConfigured>(blk::configure_session(configuration_files(), chain_shapes_of, session_kv_of));
+    chain_shapes_from = nullptr;
+    if (!session_frame->refused().empty()) {
+      printf("policy: plan-words: a session's chunks: %s\n", session_frame->refused().c_str());
+      return 2;
+    }
+  }
   if (const char *fault = chain.settle(frame->sized().proof_codes, frame->sized().request)) {
     printf("policy: plan-layout: %s: %s\n", layout_beside(args.policy).c_str(), fault);
     return 2;
+  }
+  if (session_frame) {
+    // Every chunk's first chain has the shape of chunk 0's (a chunk reads its own KV table only).
+    chain.fixed.codes = session_frame->kv().codes;
+    chain.fixed.shape.at_start = session_frame->chunk(0).shape.at_start;
+    for (int g = 0; g < NGr; g++)
+      AG[g].o->A.tieMaskEntry = [this](T *where) {
+        chain.hold_the_attempt("kv_mask_entry()");
+        chain.request->kv_mask_entry(where);
+      };
   }
   size_t rows_F = 0, rows_E = 0, blocks = 0;
   for (const blk::ReqLink &l : chain.fixed.shape.link)
@@ -218,16 +253,31 @@ inline void Prover::chain_begin_request() {
     exit(4);
   }
   CK(cudaMemcpy(hd.data(), hdr, NH * 4, cudaMemcpyDeviceToHost));
-  std::unique_ptr<blk::Binder> binder(new blk::Binder(blk::LABEL_FIRST_CHAIN, frame->proof().chains.at(0).plan));
-  blk::RequestPublic x = blk::bind_request_parameters(*binder, *frame);
   std::vector<blk::u8> words, file_words;
   file_words.reserve(4 * g_slot_entered->tokens.size());
   for (int i = 0; i < NH; i++)
     for (int b = 0; b < 4; b++) words.push_back((blk::u8)(hd[(size_t)i] >> (8 * b)));
   for (uint32_t word : g_slot_entered->tokens)
     for (int b = 0; b < 4; b++) file_words.push_back((blk::u8)(word >> (8 * b)));
-  // The statement: the batch's leaf table (`IndexName`), that table's number, the request, its words.
-  blk::bind_request_statement(*binder, x, opening_of_the_batch->table, opening_of_the_batch->entry, words, file_words);
+  // The statement: the batch's leaf table (`IndexName`), that table's number, the request, its words;
+  // a session's chunk also its number and the names of the KV tables that it reads (session_kv.cuh).
+  std::unique_ptr<blk::Binder> binder;
+  blk::RequestPublic x;
+  if (session_frame) {
+    const unsigned k = (unsigned)g_slot_entered->part.chunk;
+    if (g_slot_entered->part.chunk < 0 || k >= kv_names.size()) {
+      printf("internal error: the chain: a session's chunk starts without its KV table\n");
+      exit(4);
+    }
+    binder.reset(new blk::Binder(blk::LABEL_CHUNK_FIRST_CHAIN, session_frame->chunk(k).first));
+    blk::ChunkPublic cx = blk::bind_chunk(*binder, *session_frame, k, opening_of_the_batch->table, opening_of_the_batch->entry, words, file_words, kv_names, nullptr);
+    x = cx.r;
+    g_slot_entered->part.kv_lin = cx.kv.at(0);
+  } else {
+    binder.reset(new blk::Binder(blk::LABEL_FIRST_CHAIN, frame->proof().chains.at(0).plan));
+    x = blk::bind_request_parameters(*binder, *frame);
+    blk::bind_request_statement(*binder, x, opening_of_the_batch->table, opening_of_the_batch->entry, words, file_words);
+  }
   explicit_bzero(file_words.data(), file_words.size()); // this copy alone: the binder's list and x.file_words hold the words until they are freed
   g_slot_entered->part.lin = x.lin;
   const ChainPublic bound{x.lin.codes, x.shape, x.layout};

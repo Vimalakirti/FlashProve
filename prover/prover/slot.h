@@ -190,7 +190,7 @@ static inline unsigned flags_of(const Slot &s) {
 // keep their values. GPU memory is zeroed or restored elsewhere, at the end of each batch pass
 // (wipe_behind_the_wave(), request.cuh).
 static inline void clear_slot(Slot &s) {
-  s.part.withhold(), s.part.let_go(), s.part.first.reset();
+  s.part.withhold(), s.part.let_go(), s.part.first.reset(), s.part.chunk = -1;
   s.coins.reset(); // wipes its key; after `part`, whose context draws from it
   for (auto *words : {&s.tokens, &s.record}) {
     if (!words->empty()) explicit_bzero(words->data(), words->size() * sizeof(uint32_t));

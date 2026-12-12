@@ -51,3 +51,9 @@ static u32 cpProofHead(const string &b, u32 ver) {
   if (cpWord(b, 0) != blk::TAG_PROOF || cpWord(b, 1) != ver) refuse("cp-proof-head");
   return cpWord(b, 2);
 }
+// A chunk file's header (-session): TAG_CHUNK, the version word, k (blocks/frame/session_kv.h).
+static u32 cpChunkHead(const string &b, u32 ver) {
+  if (b.size() < 4 * CP_PROOF_HEADW) refuse("cp-proof-length");
+  if (cpWord(b, 0) != blk::tag_of('C', 'P', 'C', 'K') || cpWord(b, 1) != ver) refuse("cp-proof-head");
+  return cpWord(b, 2);
+}

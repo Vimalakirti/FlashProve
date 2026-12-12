@@ -454,6 +454,8 @@ class UnprovedTable final {
   friend bool read_key_table_unproved(const Configured &, Reader &, UnprovedTable &, const char *&);
   friend bool read_entry_table_unproved(const Configured &, Reader &, UnprovedTable &, const char *&);
   friend IfTested check_entry_if_tested(const Configured &, const UnprovedTable &, Reader &, const char *&, std::vector<std::pair<std::string, E>> *, const char **);
+  // For check_session_if_tested() (blocks/frame/session_kv.h), as check_proof_if_tested() below.
+  friend TestedTable session_table_as_if_tested(const UnprovedTable &);
   friend IfTested check_proof_if_tested(const Configured &, const UnprovedTable &, u32, const std::vector<u8> &, const std::vector<u8> &, const E &, Reader &,
                                         const std::function<bool(VerifierContext &, const RequestPublic &, LinksResult &)> &, const std::function<void(Binder &)> &, const char *&, ProofFacts *,
                                         const char **);

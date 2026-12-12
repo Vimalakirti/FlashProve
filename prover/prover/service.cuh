@@ -155,6 +155,8 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
     s.state = SlotState::Live;
     snprintf(s.id, sizeof s.id, "%d", j);
     const double arrived = epoch();
+    // Under a line lP the chunk's KV table comes first: its first chain names it (session_kv.cuh).
+    if (session_frame && session_kv_table(s)) return the_batch_gets_no_proof(End::Refused, times);
     wave_carries = false;
     weight_stream.no_walk_follows = false;
     weight_stream.rooms_will_be_lent = false;
@@ -176,6 +178,10 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
     if (int rc = prove_wave(*this, wave)) return rc;
   }
   wave_carries = false;
+  // A session with KV tables: their shared chains, before the opening's thread draws from the
+  // batch's generator too (session_kv.cuh).
+  if (session_frame && !kv_tables.empty())
+    if (int rc = session_kv_close()) return rc;
   hz::key32_wipe(); // after the last batch pass: wipes the process-wide copy of the process key
   slot_pads_second.wipe_the_key();
   times.waves = epoch() - waves_begin;
@@ -273,7 +279,7 @@ inline void Prover::stage_the_proofs(Opening &o) {
   ending.proofs_written = true;
   blk::Writer head; // tag, version word, the batch's leaf table's number (blocks/frame/heads.h)
   blk::write_head(head, blk::TAG_PROOF, b.leaf);
-  ending.writer.thread = std::thread([this, &ending, &b, failed, head = head.bytes()] {
+  ending.writer.thread = std::thread([this, &ending, &b, failed, head_bytes = head.bytes()] {
     for (int j = 0; j < b.B; j++) {
       const Slot &s = b.slot[j];
       if (failed >> j & 1 || s.state == SlotState::Empty) continue;
@@ -282,6 +288,8 @@ inline void Prover::stage_the_proofs(Opening &o) {
         name_the_end("no-first-chain");
         exit(4);
       }
+      // A session's chunk with a KV table: a chunk file's head (session_kv.cuh).
+      const std::vector<blk::u8> &head = session_frame && s.part.chunk >= 0 ? kv_tables.at((size_t)s.part.chunk)->head : head_bytes;
       ending.proofs_written = spool.stage_answer(s.id, {{"y", &s.y, 4},
                                                         {"proof", head.data(), head.size()},
                                                         {"proof", s.part.first->data(), s.part.first->size()}}) &&
@@ -524,6 +532,7 @@ inline int Prover::end_the_batch(bool in_a_pass) {
       // After stage_the_proofs()'s parts: binding tree place and path | shared | second chain.
       staged = spool.stage_answer(s.id, {{"proof", s.part.path.data(), s.part.path.size()},
                                          {"proof", at_hand->order->shared().data(), at_hand->order->shared().size()},
+                                         {"proof", s.part.kv_path.data(), s.part.kv_path.size()}, // a session's chunk only; else empty
                                          {"proof", s.part.second.data(), s.part.second.size()}});
     if (!staged) {
       printf("the spool: %s\n", spool.why);
@@ -545,6 +554,11 @@ inline int Prover::end_the_batch(bool in_a_pass) {
   // (batch_end()), and clears the slots (see clear_slot()). The spool keeps the ids and the
   // outcomes for the release.
   if (int rc = batch_end()) return rc;
+  if (session_frame && !session_file.empty() && times.cause == End::None && !spool.write_session_file(session_file)) {
+    printf("the spool: %s\n", spool.why);
+    stop(End::WriteFailed);
+  }
+  if (session_frame) session_kv_end(); // before the engine goes, on which the KV shared chains ran
   for (int j = 0; j < b.B; j++) clear_slot(b.slot[j]);
   b.coins.reset();          // after the order's object (batch_end()), which drew from them
   at_hand->engine.reset();  // after the slots' parts, which held tables and trees on it

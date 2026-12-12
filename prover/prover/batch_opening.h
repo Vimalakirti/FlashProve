@@ -14,6 +14,7 @@
 // first query (the hash input that fixes a chain's statement); a second chain's first query
 // contains the request's own seal and the shared chain's.
 #pragma once
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -29,6 +30,12 @@
 struct BatchBinds {
   hf::HfLinBind shared;                                                                            // (binder, the binding tree's root)
   std::function<void(blk::Binder &, const blk::Sealed &own, const blk::Sealed &shared)> second;    // (binder, the request's own seal, the shared chain's)
+  // A session's chunk (blocks/frame/session_kv.h), if set: its second chain's label and plan, its
+  // first query (which replaces `second`), and its further parts, behind the weight table's.
+  blk::u64 second_label = blk::LABEL_PROOF_SECOND_CHAIN;
+  std::function<const blk::Planned &(const RequestPart &)> second_plan;
+  std::function<void(blk::Binder &, const RequestPart &, const blk::Sealed &shared)> second_of;
+  std::function<void(blk::ProverContext &, RequestPart &)> second_more;
 };
 
 // Calls, in order: begin(); put(r) for each request; open(); second(r) for each request; end().
@@ -67,6 +74,15 @@ class BatchOpening {
     free_.pop_back();
     binding_.put(r.place, r.seal.digest());
   }
+  // As put(), at a given place: a session's chunk k stands at place k (blocks/frame/session_kv.h).
+  void put_at(RequestPart &r, blk::u64 place) {
+    BLK_REQUIRE(at_ == At::FIRST_PARTS, "the batch's opening: no request can join now");
+    const auto it = std::find(free_.begin(), free_.end(), place);
+    BLK_REQUIRE(it != free_.end(), "the batch's opening: the place is taken or outside the tree");
+    free_.erase(it);
+    r.place = place;
+    binding_.put(r.place, r.seal.digest());
+  }
   // Closes the binding tree and runs the shared chain. In cp_prove, calls of `keeper` inside it
   // block until the thread that called Prover::fold_begin() (prover/prover/fold_walk.cuh) makes a
   // pass over the weights, so fold_begin() runs open() on a separate thread. If open() throws,
@@ -84,8 +100,11 @@ class BatchOpening {
   // randomness (Prover::chain_coins(), prover/prover/chain_coins.cuh), not the batch's.
   void second(RequestPart &r) {
     BLK_REQUIRE(at_ == At::SECOND_PARTS && r.context, "the batch's opening: a second part is not due");
-    blk::Binder b(blk::LABEL_PROOF_SECOND_CHAIN, second_plan_);
-    binds_.second(b, r.seal, opened_.seal);
+    blk::Binder b(binds_.second_label, binds_.second_plan ? binds_.second_plan(r) : second_plan_);
+    if (binds_.second_of)
+      binds_.second_of(b, r, opened_.seal);
+    else
+      binds_.second(b, r.seal, opened_.seal);
     blk::u8 bytes[blk::DIGEST_BYTES];
     r.context->coins.bytes(bytes, sizeof bytes);
     blk::Digest random_bytes;
@@ -96,6 +115,7 @@ class BatchOpening {
       blk::ProverContext P = blk::lin_go_on(std::move(*r.context), channel);
       const blk::LinSecond x = blk::lin_second_prove(P, r.lin, r.lin_first, *opened_.context, opened_.shared);
       blk::lin_second_tests_prove(P, r.lin, r.lin_first, x);
+      if (binds_.second_more) binds_.second_more(P, r);
       channel.finish();
       P.st.require_all_tested();  // no group and no sampled oracle message is left untested
     }
@@ -105,6 +125,8 @@ class BatchOpening {
     r.path = path.bytes();
     r.let_go();
   }
+  // The shared chain's seal (for a session's KV chains, which do not follow it).
+  const blk::Sealed &shared_seal() const { return opened_.seal; }
   // The shared chain's bytes: the same in every proof of the batch.
   const std::vector<blk::u8> &shared() const {
     BLK_REQUIRE(at_ == At::SECOND_PARTS || at_ == At::OVER, "the batch's opening: the shared chain has not run");

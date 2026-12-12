@@ -532,6 +532,7 @@ void foldAllTakenF(const HFork &F) const {
   if (foldTakenF.size() != NM) refuse(F.G_ + "internal-f-draws");
   for (u8 x : foldTakenF)
     if (x != 1) refuse(F.G_ + "internal-f-draws");
+  foldTakenF.clear(); // a session's next chunk runs the same sub-proof again (cp_verify -session)
 }
 /* For each column c of matrix mu: gx[c] = sum_u vp[u] Cf[c][u], for the tie, and gv[c], with vt for
  * vp, for the reads (Cf is in cfF). Only tileSelfTestF computes these sums a second time. */

@@ -612,6 +612,14 @@ inline int Prover::prove_attention_fork(int g) {
     CK(cudaGetLastError());
     stage_clock.at(StageClock::Attention);
     Hd.prove(tr, nullptr); // continues the request's transcript tr
+    // A session's chunk: the tie's values for the row on its KV table (session_kv.cuh). Groups of one
+    // shape share Hd, so the next group's run would overwrite them.
+    if (session_frame) {
+      if (tie_hosts.size() != (size_t)NGr) tie_hosts.resize((size_t)NGr);
+      tie_hosts[(size_t)g].wipe();
+      tie_hosts[(size_t)g] = std::move(Hd.A.tieH);
+      Hd.A.tieH = AFront::TieHost();
+    }
     fork_memory.run_end();
   }
   return 0;

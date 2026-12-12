@@ -211,6 +211,7 @@ inline void Prover::chain_member_and_seal(Slot &s) {
   }
   run.index_slots().clear();  // every entry that was taken is in a pending claim now
   s.part.lin_first = blk::member_first_prove(P, s.part.lin, run.frame().at_start().at(0), std::move(pending), heavy);
+  if (session_frame) session_member_kv(s); // a session's chunk: its rows on its own KV table (session_kv.cuh)
   BLK_REQUIRE(run.channel().seal(blk::R_SEAL, s.part.seal), "a prover's channel does not refuse");
   for (std::future<void> &f : filling) f.get();  // every g_f is complete from here on
   // finish_request() ends the chain (finish_inside_a_file()) right after this call.

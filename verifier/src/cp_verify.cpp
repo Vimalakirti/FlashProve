@@ -79,6 +79,7 @@ static_assert(sizeof(VF_SOURCE_DIGEST) == 65, "VF_SOURCE_DIGEST must have 64 dig
 #include "frame/check.h"
 #include "frame/check_entry.h"
 #include "frame/check_key.h"
+#include "frame/session_kv.h" // blocks/: chunked sessions (docs/chunked-sessions-design.md, 3.3.2)
 #include "cp_configured.h"
 #include "frame/prints.h"
 #include "frame/req_frame.h"
@@ -197,6 +198,19 @@ static int EXR = 0;
 // The optional line "lP n" gives each attention segment the prefix region R of 2^n key positions,
 // for chunked sessions: docs/chunked-sessions-design.md, 3.3.1. 0: the line is absent.
 static int LP = 0;
+/* A session call (-session): the chunks of one session and the session's file. Each chunk's KV
+   table holds, for each layer l and key-value head hk, the keys after RoPE (x = 0) and the values
+   (x = 1) of the chunk's T positions: row (x L + l) Gk + hk, column t 2^ldh + ch. Every attention
+   sub-proof leaves one claim on it (its tie, vf_attention_check.h, step 7b). Milestone 5b: a chunk
+   reads its own table only (prefix_claims 0). */
+static bool SESSION = false;
+static blk::KvMatrix kvMatH;
+static blk::KvShapes kvOfH(const std::vector<std::string> &, const blk::Parameters &) {
+  blk::KvShapes k;
+  k.m = kvMatH;
+  if (!k.m.rows) k.refused = "no table of keys and values: the parameter file has no line lP";
+  return k;
+}
 // Table FS: docs/format/FORMAT.md, "The digests", Sigmoid.
 static int sigmoidClampTableEntry(int t);
 // Table SILU: docs/format/FORMAT.md, "The digests", SiLU; the callers add the 4096.
@@ -1251,6 +1265,10 @@ struct CallInputs {
   PolicyNamed policy;            // -policy: the condition policy-named replaces exact-match
   const string *keyB = nullptr, *entryB = nullptr; // bytes of key.bin, leaf file; null if not given
   string idAsked;                  // the caller's commitment ID (-id), lower-case hex; empty: none
+  // -session: chunk k's request and y files (chunk 0's also in request, y), its file; the session's file.
+  vector<vector<u32>> chunkReq, chunkY;
+  vector<const string *> chunkB;
+  const string *sessionB = nullptr;
 };
 /* The envelope of a CallInputs: `runStage` cannot read what a call is about before its plans are
    fixed, since the numbers, types and lengths of all that a proof holds must follow from the three
@@ -2216,6 +2234,10 @@ static int runStage(const StageInputs &in) {
   // buildLinksH() (vf_segments.inc) builds the request's segments, one per sub-proof. It returns
   // false if the call only asked for the list of arrays.
   std::function<int()> planEndH; // the last output of a -plan call and its exit status
+  if (SESSION) {
+    if (!LP) refuse("session-needs-lP");
+    kvMatH = blk::KvMatrix{2 * h.L * h.Gk, (unsigned)(lt + ldh), NGr, 0};
+  }
   if (!buildLinksH()) {
     printf("PLAN ONLY: no proof was checked\n");
     return 4;
@@ -2325,11 +2347,16 @@ static int runStage(const StageInputs &in) {
                       isKey ? "research code" : "research code; the key's table was taken on its form alone: what a key says of it is the stage key's to check, on the same bytes");
   }
   if (planOnly != !ask.proofB) refuse("internal-cp-cut");
-  {
-    // A request or y file whose length is not a multiple of 4 bytes is rejected here, an empty one
-    // in stFromCall().
-    if (ask.oddStatement) refuse("statement-required");
-    stFromCall(so, ask.request, ask.y, T);
+  /* Writes the statement's words that come from the caller's request R and y file Y, and what the
+     sub-proofs read of them (tokv, hWin, hOn, hOnC, hRC). again: a later chunk of a session (-session),
+     whose words replace the earlier chunk's. */
+  auto loadStatementH = [&](const vector<u32> &R, const vector<u32> &Y, bool again) {
+    if (again) {
+      const size_t at = (size_t)(h.hTok - st.data());
+      for (size_t i = at; i <= at + DW && i < so.laid.size(); i++) so.laid[i] = 0; // the tokens' digest, then y
+      hRC = 0;
+    }
+    stFromCall(so, R, Y, T);
     // The word of y follows the tokens' digest. The statement is parsed again so that h has y.
     layW((size_t)(h.hTok - st.data()) + DW, so.y);
     h = parseHeader(st);
@@ -2361,6 +2388,12 @@ static int runStage(const StageInputs &in) {
       hOnC[t] = t + 1 < T;
       hRC += t + 1 < T;
     }
+  };
+  {
+    // A request or y file whose length is not a multiple of 4 bytes is rejected here, an empty one
+    // in stFromCall().
+    if (ask.oddStatement) refuse("statement-required");
+    loadStatementH(ask.request, ask.y, false);
   }
   {
     /* The leaf table on which the proof was made is read from the leaf file, for form only. The
@@ -2507,6 +2540,40 @@ static int runStage(const StageInputs &in) {
     const blk::LinksCheck linksH = runLinksH;
     const double tProof = now();
     if (!quiet) printf("seconds: before the proof is read (the scan, the plans, blk::configure(), the request's form, the accounting) %.3f\n", tProof - t00);
+    if (SESSION) {
+      /* -session: blk::check_session (blocks/frame/session_kv.h) reads every chunk's file and the
+         session's file. Each chunk's statement is built here as for a proof file; runChunkLinksH
+         (vf_segments.inc) sets it again before the chunk's segments are checked. */
+      const size_t J = ask.chunkReq.size();
+      if (!J || ask.chunkY.size() != J || ask.chunkB.size() != J || !ask.sessionB) refuse("internal-cp-cut");
+      vector<blk::ChunkInput> chunks(J);
+      vector<vector<blk::u8>> files(J);
+      for (size_t k = 0; k < J; k++) {
+        loadStatementH(ask.chunkReq[k], ask.chunkY[k], true);
+        vector<u32> w = st;
+        w.at(statedTarget.at - 1) = 0;
+        const string a = bytesOfH(w), b = bytesOfH(so.req);
+        chunks[k].request.assign(a.begin(), a.end());
+        chunks[k].file_words.assign(b.begin(), b.end());
+        chunks[k].reply = blk::E::from(blk::from_u64(so.y));
+        files[k].assign(ask.chunkB[k]->begin(), ask.chunkB[k]->end());
+        chunks[k].file = &files[k];
+      }
+      loadChunkH = [&](unsigned k) {
+        if (k >= J) refuse("internal-session-order");
+        loadStatementH(ask.chunkReq[k], ask.chunkY[k], true);
+      };
+      const vector<blk::u8> sfile(ask.sessionB->begin(), ask.sessionB->end());
+      int bad = -1;
+      const blk::IfTested verdict = blk::check_session_if_tested(*sessH, tableH, ask.entry, chunks, sfile, runChunkLinksH, nullptr, why, &bad);
+      if (verdict == blk::IfTested::NO) {
+        printf("session: chunk %d: %s\n", bad, why ? why : "refused");
+        refuse(why && strstr(why, "another reply") ? "reply-differs" : "session-refused");
+      }
+      workHeldH(verdict == blk::IfTested::YES_WITH_WORK_IF_THE_TABLE_IS_TESTED);
+      printf("ok the session: %zu chunks, each with its first and second chain; the session's file with the shared chain of each table of keys and values\n", J);
+      if (!quiet) printf("seconds: the session %.3f\n", now() - tProof);
+    } else {
     const blk::IfTested verdict = blk::check_proof_if_tested(*confH, tableH, ask.entry, std::vector<blk::u8>(requestH.begin(), requestH.end()), std::vector<blk::u8>(fileWordsH.begin(), fileWordsH.end()), givenH, fileH, linksH, nullptr, why, &factsH);
     if (verdict == blk::IfTested::NO) {
       printf("proof: %s\n", why ? why : "refused");
@@ -2515,6 +2582,7 @@ static int runStage(const StageInputs &in) {
     workHeldH(verdict == blk::IfTested::YES_WITH_WORK_IF_THE_TABLE_IS_TESTED);
     if (!quiet)
       printf("seconds: the links with their last test %.3f | behind them (the rows on the table, the place, the shared chain, the second chain) %.3f\n", linksEndH - tProof, now() - linksEndH);
+    }
   }
   // The flags above index NGr are the attention sub-proofs'.
   for (u64 g = 0; g < 2 * NGr + 1; g++)
@@ -3048,6 +3116,8 @@ static int cpUsage(const string &fault) {
       "    [-no-proof-of-work] [-j <threads>] [-q] [-show-stages] [-next-token]\n"
       "    [-policy <kind>,<C>,<theta>,<cap>,<s>,<sh>]\n"
       "  one call checks ivk's key.bin, the entry ivk/leaf/<k>.bin that the proof names, and the proof\n"
+      "  or: cp_verify -session <config folder> <ivk folder> <session folder> <J> -id <hex> [options]: chunks 0 .. J-1,\n"
+      "    <k>.req <k>.y <k>.chunk in the session folder, and its file `session` (docs/chunked-sessions-design.md)\n"
       "  -id: the commitment's ID, which names the key's table and the three files of the config folder together. Take it\n"
       "    from where the commitment is published, or from whoever vouches for the model, before you send your request,\n"
       "    and never from the files that you were sent. Each stage forms the ID of the files, once it has planned from the\n"
@@ -3304,7 +3374,11 @@ static int cpMain(int argc, char **argv) {
   testBuildLine(); // prints only in a test build (vf_common.h, TEST_BUILD)
   if (argc > 1 && !strcmp(argv[1], "-plan")) return cpPlanMain(argc, argv);
   const bool keyPart = argc > 1 && !strcmp(argv[1], "-key"), leafPart = argc > 1 && !strcmp(argv[1], "-leaf");
-  const int first = keyPart || leafPart ? 2 : 1, places = keyPart ? 2 : leafPart ? 3 : 5;
+  // cp_verify -session CONFIG_DIR PUBLIC_KEY_DIR SESSION_DIR J: chunks 0 .. J - 1 of a session, each
+  // <k>.req, <k>.y, <k>.chunk in SESSION_DIR, and its file `session` (docs/chunked-sessions-design.md).
+  const bool sessionPart = argc > 1 && !strcmp(argv[1], "-session");
+  SESSION = sessionPart;
+  const int first = keyPart || leafPart || sessionPart ? 2 : 1, places = keyPart ? 2 : leafPart ? 3 : sessionPart ? 4 : 5;
   if (argc < first + places) return cpUsage("too few arguments: this call wants " + std::to_string(places) + " file and folder names");
   char **const at = argv + first;
   const char *bitsArg = nullptr, *jArg = nullptr, *idArg = nullptr;
@@ -3351,7 +3425,8 @@ static int cpMain(int argc, char **argv) {
   cpPolicySays(policy, 0, 0); // checks -policy by its numbers only, before any file is opened
   innerThreads = nthreads; // readWords reads a large file on several threads
 
-  string keyB, entryB, proofB;
+  string keyB, entryB, proofB, sessionB;
+  vector<string> chunkB;
   CallInputs about; // what the call is about; the stage request seals it
   const CpConf conf = cpConfRead(at[0]);
   needBytes(keyPart || leafPart ? at[1] : (string(at[1]) + "/key.bin").c_str(), keyB, "key");
@@ -3366,6 +3441,33 @@ static int cpMain(int argc, char **argv) {
   cpKeyHead(keyB, polVer);
   if (leafPart) {
     needBytes(at[2], entryB, "entry");
+  } else if (sessionPart) {
+    u32 J = 0;
+    if (!decimal(at[3], 64, J) || !J) return cpUsage("after the session's folder comes its number of chunks, 1 to 64");
+    u64 lt = 0;
+    const bool hasLt = polWord(conf.pol, "lt", lt) && lt <= 20;
+    const string dir = at[2];
+    about.chunkReq.resize(J), about.chunkY.resize(J), chunkB.resize(J);
+    u32 k0 = 0;
+    for (u32 k = 0; k < J; k++) {
+      const string base = dir + "/" + std::to_string(k);
+      if (hasLt) cpLengthHeld((base + ".req").c_str(), (1ull << lt) + 2);
+      cpLengthHeld((base + ".y").c_str(), 1);
+      bool oP = false, oQ = false;
+      mustReadWords((base + ".req").c_str(), about.chunkReq[k], oP, "request");
+      mustReadWords((base + ".y").c_str(), about.chunkY[k], oQ, "y");
+      about.oddStatement = about.oddStatement || oP || oQ;
+      needBytes((base + ".chunk").c_str(), chunkB[k], "proof");
+      const u32 e = cpChunkHead(chunkB[k], polVer);
+      if (k && e != k0) refuse("cp-session-leaves"); // every chunk names the leaf of chunk 0
+      k0 = e;
+    }
+    needBytes((dir + "/session").c_str(), sessionB, "proof");
+    about.request = about.chunkReq[0], about.y = about.chunkY[0];
+    if (!about.oddStatement) cpPolicyHeld(policy, conf.pol, about.request);
+    proofB = chunkB[0];
+    about.entry = k0;
+    if (!readWholeFile((string(at[1]) + "/leaf/" + std::to_string(k0) + ".bin").c_str(), entryB)) refuse("cp-entry-missing");
   } else if (!keyPart) {
     bool oP = false, oQ = false;
     u64 lt = 0;
@@ -3391,6 +3493,10 @@ static int cpMain(int argc, char **argv) {
                          CallInputs a;
                          if (!oneTime) printf("leaf number %u\n", (unsigned)about.entry); // in the stage's output; `stagesText` says when that is printed
                          if (!oneTime) a = about, a.proofB = &proofB, a.nextTokenAsked = nextTokenAsked, a.policy = policy;
+                         if (!oneTime && sessionPart) {
+                           for (const string &c : chunkB) a.chunkB.push_back(&c);
+                           a.sessionB = &sessionB;
+                         }
                          a.keyB = &keyB;
                          if (oneTime != 1) a.entryB = &entryB;
                          a.idAsked = idAsked;

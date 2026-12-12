@@ -418,7 +418,7 @@ struct AFork {
       }
     // The tables' size in words. Its terms, in order: `as`, ah, ao, qa, bA. A unit of FR has no
     // table on qa for its keys (they are the prefix's), and region R has a fourth table on `as`.
-    const size_t nAS = cf.lP ? 4 : 3, nQA = 2 * nKF + 5 - nFR;
+    const size_t nAS = cf.lP ? 4 : 3, nQA = 2 * nKF + 5 - nFR + (cf.lP ? 1 : 0); // with lP: qTie (3.3.2)
     return WPE * (nAS * kAs + (nKF + 6) * fillH + (fillO * T >> cf.la) + nQA * (fillQ * T >> cf.la) + 3 * kbA);
   }
   // The score tile (I, J), J < I, in slot sg of slot row P. Not tested: P < hP and sg < nT - 1.

@@ -24,16 +24,23 @@ struct RequestPart {
   blk::Sealed seal;
   blk::u64 place = 0;                            // in the binding tree: set by put()
   std::vector<blk::u8> path, second;             // made by second(): the request's place, salt and path; the second chain's bytes
+  // A session's chunk (-session with a line lP; blocks/frame/session_kv.h): its number, LIN's public
+  // inputs on its own KV table and that test's first part; its place in that table's binding tree
+  // (kv_path), made at the session's close.
+  int chunk = -1;
+  blk::LinPublic kv_lin;
+  blk::LinFirst kv_first;
+  std::vector<blk::u8> kv_path;
   // Zeroes the proof bytes; the slot's failure word (slot.h), not this call, withholds the proof
   // file. After finish_request()'s call, BatchOpening::put() and second() still run; second()
   // refills `path` and `second`.
   void withhold() {
     if (first) explicit_bzero(const_cast<blk::u8 *>(first->data()), first->size()), first->clear();
-    for (std::vector<blk::u8> *v : {&path, &second}) {
+    for (std::vector<blk::u8> *v : {&path, &second, &kv_path}) {
       if (!v->empty()) explicit_bzero(v->data(), v->size());
       v->clear();
     }
   }
   // Frees everything but the proof bytes, `lin`, `seal` and `place`.
-  void let_go() { context.reset(), channel.reset(), binder.reset(), lin_first = blk::LinFirst(); }
+  void let_go() { context.reset(), channel.reset(), binder.reset(), lin_first = blk::LinFirst(), kv_first = blk::LinFirst(); }
 };

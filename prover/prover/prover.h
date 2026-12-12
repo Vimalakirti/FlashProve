@@ -21,6 +21,8 @@
 #pragma once
 #include "common/made_up_alone.h"
 #include "frame/check.h"
+#include "frame/session_kv.h"
+#include "frame/session_kv_cpu.h"
 #include "frame/files.h"
 #include "prover/layer_fork.h"
 #include "prover/chain_host.cuh"
@@ -556,6 +558,34 @@ struct Prover {
   // before the first batch.
   std::vector<std::function<void(blk::Plan &, unsigned moment)>> chain_link_plan;
   std::unique_ptr<blk::Configured> frame;
+  // -session under a parameter file with a line lP (docs/chunked-sessions-design.md, 3.3.2;
+  // prover/prover/session_kv.cuh): the configuration of a session's chunks, which replaces `frame`'s
+  // plans of the first and second chains; and each chunk's KV table, committed before its first chain.
+  std::unique_ptr<blk::SessionConfigured> session_frame;
+  struct KvTable {
+    blk::KvEntries M;                            // rows (x L + l) Gk + hk, columns t 2^ldh + ch: hidden values
+    std::unique_ptr<blk::IndexCpu> index;
+    blk::IndexName name;
+    std::vector<blk::u8> head;                   // a chunk file's head: TAG_CHUNK, the leaf, the KV table's name
+    std::unique_ptr<blk::LinBegun> begun;
+    std::unique_ptr<blk::LinBinding> binding;
+    // Its shared chain, at the session's close.
+    std::unique_ptr<blk::Binder> b;
+    std::unique_ptr<blk::ProverRounds> chn;
+    std::unique_ptr<blk::ProverContext> P;
+    blk::LinShared shared;
+    blk::Sealed seal;
+    blk::Writer bytes;
+  };
+  std::vector<std::unique_ptr<KvTable>> kv_tables;
+  std::vector<blk::IndexName> kv_names;
+  std::vector<blk::u8> session_file;
+  int session_kv_table(Slot &s);   // the chunk's forward pass and its KV table, before its first chain
+  int session_kv_close();          // the KV tables' shared chains and the session's file
+  void session_binds(BatchBinds &binds, const blk::IndexName *table);
+  void session_member_kv(Slot &s); // the ties' rows on the chunk's KV table: chain_member_and_seal()
+  void session_kv_end();
+  std::vector<AFront::TieHost> tie_hosts; // per layer group: its attention sub-proof's tie, for the chunk's end
   // The three public files' bytes, in the order in which they are hashed into the configuration
   // digest: the parameter file, the layout file, the quantization scales (the bytes of KL.bin).
   // Valid once read_inputs() has returned.
