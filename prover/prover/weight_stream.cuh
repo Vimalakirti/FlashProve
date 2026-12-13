@@ -69,14 +69,17 @@ struct GrowingRoom {
     return (char *)b;
   }
   // Sparse backing (WeightStream::sparse_experts): need() only reserves the addresses and records
-  // `extent`; physical memory is created and mapped step by step under the bytes in use
-  // (map_range()), and zeroed, unmapped and given back to the driver when the buffer's next tenant
-  // comes (unmap_all()), so that the GPU holds only the steps under experts in use. While a step is
-  // mapped it is in fork_memory's record under its own address, so that wipe() zeroes it at the
-  // end; unmap_all() zeroes it before giving it back. `mapped` then counts the mapped steps.
+  // `extent`; physical memory is created and mapped under the bytes in use (map_range()), and
+  // zeroed, unmapped and given back to the driver when the buffer's next tenant comes (unmap_all()),
+  // so that the GPU holds only the steps under experts in use. Each run of consecutive steps that
+  // one map_range() call maps is one allocation of the driver (a call per 2 MB step took 0.6 s for
+  // 6 GB on an A100, one call per run milliseconds). While a run is mapped it is in fork_memory's
+  // record under its own address, so that wipe() zeroes it at the end; unmap_all() zeroes it before
+  // giving it back. `mapped` then counts the mapped steps' bytes.
   bool sparse = false;
   size_t extent = 0;
-  std::vector<CUmemGenericAllocationHandle> page; // per step of `extent`: its memory, or 0
+  std::vector<CUmemGenericAllocationHandle> page; // per step of `extent`: the memory of its run, or 0
+  std::vector<size_t> run;                        // per step: at a run's first step its length in steps, else 0
   size_t span() const { return sparse ? extent : mapped; }
   static void check_cu(CUresult r, const char *what) {
     if (r != CUDA_SUCCESS) {
@@ -96,45 +99,66 @@ struct GrowingRoom {
     prop.location.id = device;
     return prop;
   }
+  // Maps steps q .. q + len - 1, all unmapped, as one run; false if the driver has not the memory
+  // for one allocation of that length (nothing is then mapped).
+  bool map_run(size_t q, size_t len, const CUmemAllocationProp &prop, const CUmemAccessDesc &access) {
+    char *const p = base + q * step;
+    CUmemGenericAllocationHandle h = 0;
+    const CUresult r = cuMemCreate(&h, len * step, &prop, 0);
+    if (r == CUDA_ERROR_OUT_OF_MEMORY && len > 1) return false;
+    check_cu(r, "cuMemCreate");
+    check_cu(cuMemMap((CUdeviceptr)p, len * step, 0, h, 0), "cuMemMap");
+    check_cu(cuMemSetAccess((CUdeviceptr)p, len * step, &access, 1), "cuMemSetAccess");
+    for (size_t i = 0; i < len; i++) page[q + i] = h;
+    run[q] = len;
+    fork_memory.device_buffers[p] = len * step; // so that wipe() zeroes it
+    fork_memory.purpose_of[p] = "pool of GPU memory for sparse experts";
+    mapped += len * step;
+    return true;
+  }
   // Maps every step that [at, at + n) touches.
   void map_range(size_t at, size_t n) {
     if (!sparse || !n) return;
     page.resize((extent + step - 1) / step, 0);
+    run.resize(page.size(), 0);
     const CUmemAllocationProp prop = chunk_prop();
     CUmemAccessDesc access{};
     access.location = prop.location;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    for (size_t q = at / step; q < page.size() && q * step < at + n; q++) {
-      if (page[q]) continue;
-      char *const p = base + q * step;
-      check_cu(cuMemCreate(&page[q], step, &prop, 0), "cuMemCreate");
-      check_cu(cuMemMap((CUdeviceptr)p, step, 0, page[q], 0), "cuMemMap");
-      check_cu(cuMemSetAccess((CUdeviceptr)p, step, &access, 1), "cuMemSetAccess");
-      fork_memory.device_buffers[p] = step; // so that wipe() zeroes it
-      fork_memory.purpose_of[p] = "pool of GPU memory for sparse experts";
-      mapped += step;
+    const size_t end = std::min(page.size(), (at + n + step - 1) / step);
+    for (size_t q = at / step; q < end;) {
+      if (page[q]) {
+        q++;
+        continue;
+      }
+      size_t len = 0;
+      while (q + len < end && !page[q + len]) len++;
+      if (!map_run(q, len, prop, access)) // too long for one allocation: step by step
+        for (size_t i = 0; i < len; i++) map_run(q + i, 1, prop, access);
+      q += len;
     }
   }
   void map_whole() { map_range(0, extent); }
-  // Zeroes, unmaps and gives back every step. The caller has waited until no queued work reads or
+  // Zeroes, unmaps and gives back every run. The caller has waited until no queued work reads or
   // writes the buffer.
   void unmap_all() {
     bool any = false;
-    for (size_t q = 0; q < page.size(); q++)
-      if (page[q]) {
-        CK(cudaMemsetAsync(base + q * step, 0, step, cudaStreamPerThread));
+    for (size_t q = 0; q < run.size(); q++)
+      if (run[q]) {
+        CK(cudaMemsetAsync(base + q * step, 0, run[q] * step, cudaStreamPerThread));
         any = true;
       }
     if (!any) return;
     CK(cudaStreamSynchronize(cudaStreamPerThread));
-    for (size_t q = 0; q < page.size(); q++)
-      if (page[q]) {
+    for (size_t q = 0; q < run.size(); q++)
+      if (const size_t len = run[q]) {
         char *const p = base + q * step;
-        check_cu(cuMemUnmap((CUdeviceptr)p, step), "cuMemUnmap");
+        check_cu(cuMemUnmap((CUdeviceptr)p, len * step), "cuMemUnmap");
         check_cu(cuMemRelease(page[q]), "cuMemRelease");
         fork_memory.device_buffers.erase(p);
         fork_memory.purpose_of.erase(p);
-        page[q] = 0, mapped -= step;
+        for (size_t i = 0; i < len; i++) page[q + i] = 0;
+        run[q] = 0, mapped -= len * step;
       }
   }
   // Ensures that at least `bytes` bytes are mapped at `base`; exits if it cannot.
@@ -855,32 +879,42 @@ struct WeightStream : wb::Placement {
   // borrowed through room() since the last done(). After pass() every buffer counts as empty: call
   // restart() before the next ready().
   template <class F> void pass(F f) {
-    pass(f, [](int) {});
+    pass(f, [](int, int) {});
   }
-  // With experts_by_layer, routed(layer) is called before f(g) for each of group g's layers with
-  // experts; the work that it queues runs after those experts are loaded. No experts are loaded
-  // twice. With ends_by_turns, after all groups, routed(-1) is called likewise for the embedding
-  // and routed(-2) for the head. f(g) must not read the experts: when routed(layer) has returned,
-  // their buffers may be released to later experts.
+  // With experts_by_layer, routed(layer, -1) is called before f(g) for each of group g's layers
+  // with experts; the work that it queues runs after those experts are loaded. No experts are
+  // loaded twice. With ends_by_turns, after all groups, routed(-1, -1) is called likewise for the
+  // embedding and routed(-2, -1) for the head. f(g) must not read the experts: when routed() has
+  // returned, their buffers may be released to later experts. With sparse_experts and
+  // experts_by_tensor, routed(layer, kind) is called for each of the layer's tensors in turn (kind 7
+  // gate, 8 up, 10 down), and each tensor's steps go back to the pool before the next is loaded: a
+  // walk then holds one routed tensor at a time, not a layer's three.
   template <class F, class R> void pass(F f, R routed) {
     const int groups = (int)rest.image.size(), all_experts = (int)experts.image.size();
     first_loads(true);
     for (int g = 0; g < groups; g++) {
       ready(g);
-      // With experts_by_tensor, routed(layer) is called once, after the wait for the layer's third
-      // tensor; none of the layer's buffers is given back before that.
-      const int together = experts_by_tensor ? 3 : 1;
+      // With experts_by_tensor, routed(layer, -1) is called once, after the wait for the layer's
+      // third tensor; none of the layer's buffers is given back before that. With sparse_experts,
+      // tensor by tensor (above).
+      const bool by_tensor = experts_by_tensor && sparse_experts;
+      const int together = experts_by_tensor && !by_tensor ? 3 : 1;
       for (int e = experts_by_layer ? experts_of(g).first : 0; experts_by_layer && e < experts_of(g).second; e++) {
         if (sparse_experts && experts.in_room[experts.room_number(e)] != e) load(experts, e); // first_loads() left it
         experts_ready(e);
         if ((e - experts_of(g).first) % together != together - 1) continue;
-        routed(layers_with_experts[e]);
+        if (by_tensor) {
+          const int t = e - experts_of_layer(layers_with_experts[e]);
+          routed(layers_with_experts[e], t == 0 ? 7 : t == 1 ? 8 : 10);
+        } else
+          routed(layers_with_experts[e], -1);
         for (int x = e - together + 1; x <= e; x++)
-          if (const int next = next_later_in_the_room(x, all_experts))
+          if (const int next = !experts.room_of(x).sparse ? next_later_in_the_room(x, all_experts) : 0)
             give_back(experts, x, next);
           else if (experts.room_of(x).sparse) {
-            // No later number of this pass comes to the buffer: once routed()'s work is done, its
-            // steps go back to the pool, so that a pass holds no more experts than lean turns do.
+            // Once routed()'s work is done, the buffer's steps go back to the pool, so that a pass
+            // holds no more experts than lean turns do; a later number of this pass that comes to
+            // the buffer is loaded at its turn (above), not now beside the ones still to be folded.
             CK(cudaStreamSynchronize(cudaStreamPerThread));
             experts.room_of(x).unmap_all();
             present[experts.room_number(x)].clear();
@@ -895,7 +929,7 @@ struct WeightStream : wb::Placement {
     }
     for (int e = ends_by_turns ? end_unit[0] : all_experts; e < all_experts; e++) {
       experts_ready(e);
-      routed(layers_with_experts[e]);
+      routed(layers_with_experts[e], -1);
       if (e + experts.n_rooms < all_experts) give_back(experts, e, e + experts.n_rooms);
     }
     for (Part *p : parts())

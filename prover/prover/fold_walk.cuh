@@ -115,7 +115,7 @@ inline void Prover::list_the_units() {
 // loads them, then the embedding and the output head. A layer group is `shape.Lam` consecutive
 // layers. The last argument of fold_group_for_opening() (opening_in_process.cuh) selects among a
 // group's units: -2 all, -1 those that are not routed experts, a layer's number that layer's routed
-// experts. Afterwards no group counts as loaded: call weight_stream.restart() before requests are
+// experts (with a kind, 7, 8 or 10, as the next argument: only that tensor of them). Afterwards no group counts as loaded: call weight_stream.restart() before requests are
 // proved again.
 inline int Prover::fold_units_from_the_stream() {
   list_the_units();
@@ -126,13 +126,13 @@ inline int Prover::fold_units_from_the_stream() {
         stop_if_asked();
         if (!rc) rc = fold_group_for_opening(g, kind, layer, weight_stream.experts_by_layer ? -1 : -2);
       },
-      [&](int routed_layer) {
+      [&](int routed_layer, int only_kind) {
         stop_if_asked();
         if (rc) return;
         if (routed_layer < 0) { // -memory rest-by-turns: the embedding (-1), then the head (-2), each after its load
           rc = fold_end_for_opening(-1 - routed_layer);
         } else
-          rc = fold_group_for_opening(routed_layer / block_weights->shape.Lam, kind, layer, routed_layer);
+          rc = fold_group_for_opening(routed_layer / block_weights->shape.Lam, kind, layer, routed_layer, only_kind);
       });
   if (rc) return rc;
   for (int which = 0; which < 2 && !weight_stream.ends_by_turns; which++)

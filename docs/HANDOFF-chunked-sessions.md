@@ -52,7 +52,9 @@ Port zkMoE's ideas into FlashProve:
 | Full size 4096: rotary tie check beyond 2^10 (`scales/tests/table_ties.py`, `rotaryServed` in `vf_common.h`); 4-byte softmax remainder (wd = 4, line S = S + 32(wd - 3)) | this branch | done; kit `prover/examples/target_small_f2_exr2_lp8_w4`: 3-chunk session YES. Positions 1024-8191 have weaker floors (design doc 6) |
 | KV tail sized to the opened columns; GPU nonce search for KV shared chains | this branch | done; close 945 s -> 1.5-2.9 s after the last chunk (lp8, A100) |
 | A/B evidence harness `prover/tests/bench_sessions.sh` (modes A-E), kit `target_small_f2_exr2_lt8`, results `docs/chunked-sessions-results.md` | this branch | done at small size: sessions work, C's latency flat in J; but a one-shot T = 256 proof beats a 4-chunk session (2.6 s / 6.0 MB vs 3.9 s after the last token / 22.2 MB) |
-| One weight-table shared chain per session (not per chunk); KV shared chains at the close in parallel | | not started; the two overheads the results doc locates |
+| One weight-table shared chain per session (not per chunk) | f4812fe9 | done: the session file holds it once; session bytes 22.2 MB -> 20.2 MB at small size (J = 4) |
+| KV shared chains at the close in parallel | | not done, on purpose: 90% of their time is the proof-of-work search, whose kernel already fills the GPU (4 blocks per multiprocessor, `blocks/hash/work_search.cuh`), so running the chains side by side would save little |
+| Per-chunk cost and memory follow S: `-memory ...,sparse-experts`, routed tables over min(NE, T) slots, cuBLAS for T >= 16, the close's walks by groups of rectangles, one routed tensor at a time in a walk | f4812fe9, 335ec662, this branch | done; Maverick-width kit (4 layers): chunks 9-10 s -> 1-3 s, close 46 s -> 12-17 s, NE 256 runs only with sparse experts (results doc 5) |
 | Full-size A/B on H100 (E at T = 1024 and lt 11/12 if it fits; D at T = 1024, lP 12, wd 4, GAP = real generation time) | | not started |
 
 ## M5c-1 WIP: what is done and what is left

@@ -138,10 +138,14 @@ per session:
   launch (u, omega), or turned and multiplied in a few products of 2^15 columns (the drawn columns).
   The same sums, regrouped: the prover's own test of the opened columns' nodes against the stored
   ones ([hc-own-node]) and cp_verify check them.
-- **The close holds one layer's experts at a time.** With `sparse-experts` a walk loads each unit of
+- **The close holds one routed tensor at a time.** With `sparse-experts` a walk loads each unit of
   experts at its turn and gives its memory back once the keeper has it (`WeightStream::pass()`);
   before, set-up's first loads mapped every buffer at once, so a model whose experts do not fit
-  beside the prover's tables failed at the close although every chunk fitted.
+  beside the prover's tables failed at the close although every chunk fitted. Under `-memory lean`
+  (experts by tensor) the walk folds each routed tensor alone (`fold_group_for_opening(..., kind)`)
+  and frees it before the next is loaded, instead of a layer's three: at NE = 256 the close's peak
+  fell from 70.8 to 59.6 GB. Each run of steps that one `map_range()` call maps is one allocation of
+  the driver: 2 MiB calls took 0.6 s per 6 GB tensor, so the close went to 36 s; with runs, 24 s.
 - **A cut index that is not a power of two.** Kind 10's cut index is d; at d = 5,120 = 5 * 2^10
   the cut takes bits z - t .. z - 1 of the output (class 'H'), and the row pass over blocks runs each
   of the d >> z pieces separately (`BlockWeights::row_pass()`), adding the pieces' sums.

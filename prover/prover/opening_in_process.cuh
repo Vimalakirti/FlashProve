@@ -154,7 +154,7 @@ static inline size_t plane_bytes(const wb::Shape &shape, int tensor, int layer) 
 // blocks, the model file's, into planes in a work buffer before the product; the other units are
 // passed as planes of signed bytes, decoded into scratch memory first if stored only as blocks.
 inline int Prover::fold_group_for_opening(int g, const std::vector<int> &unit_kind, const std::vector<int> &unit_layer,
-                                          int routed_of) {
+                                          int routed_of, int only_kind) {
   InsideTheCloseLibrary inside;
   cudaStream_t s = cudaStreamPerThread;
   const wb::Shape &shape = block_weights->shape;
@@ -163,6 +163,7 @@ inline int Prover::fold_group_for_opening(int g, const std::vector<int> &unit_ki
     // A kind above 11 (embedding, head) is in no layer group: fold_end_for_opening() passes it.
     if (kind > 11 || layer / shape.Lam != g) continue;
     if (routed_of != -2 && (kind == 7 || kind == 8 || kind == 10 ? layer != routed_of : routed_of != -1)) continue;
+    if (only_kind >= 0 && kind != only_kind) continue; // one routed tensor of the layer (WeightStream::pass())
     if (kind == 7 || kind == 8 || kind == 10) {
       const wb::Blocks *b = block_weights->blocks(kind == 7 ? 10 : kind == 8 ? 11 : 12, layer);
       if (!b) {

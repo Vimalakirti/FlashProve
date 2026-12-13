@@ -199,3 +199,46 @@ mode above (peak 59.6 to 66.4 GB).
 
 Not shown here: whether these hold at 48 layers, on an H100, with a model's own weights, or with
 another top-k.
+
+## 6. Against the original FlashProve (main), same kit and GPU (2026-12-13)
+
+What ran. `main` (0.16.0-rc.26) built with the same A100 changes as the branch's builds (sm_80
+and three kernel settings for its shared memory, never committed), on the Maverick-width kit of
+section 5 without the lines `exr` and `lP` (a layout made by `main`'s own `cp_verify -plan`), committed
+by `main`'s `cp_commit`. Every proof below: `cp_verify` exit 0, `YES`. "main + cuBLAS" is `main` with
+the branch's rule for small T in `prover_gemm()` (that fix alone, a dev build); the branch is build
+m21, sessions of 4 chunks of 64 with `-memory lean,sparse-experts`. Seconds; one run each.
+
+| | main | main + cuBLAS | branch |
+|---|---|---|---|
+| 64 positions, NE 128: proof (waves) | 9.9-11.9 | 1.1-2.2 | chunks 1.1-2.7 |
+| 64 positions, NE 256: proof (waves) | 9.8 | 1.1 | chunks 1.1-1.7 |
+| opening (walks and finish), NE 128 | 3.7-6.0 | 4.8-5.8 | close 16.4 (11.1 with experts resident) |
+| opening, NE 256 | 5.9-8.8 | 6.4-8.3 | close 24.3 |
+| peak GPU memory, NE 128 / NE 256 | 40.0 / 58.6 GB | the same | 55.5 / 59.6 GB |
+| 256 positions, NE 128 | one request: waves 1.3, opening 4.6-5.9, peak 41.2 GB | | one request does not fit (`exr 2`); 4 chunks and a close of 16 s |
+
+What this shows, at 4 layers and these widths:
+
+- The branch's per-chunk speed-up of section 5 came from the cuBLAS rule, which speeds up `main`
+  just as much (9.9 s -> 1.1 s per request of 64). With it, `main` is no slower per 64 positions,
+  and its request time does not grow from NE 128 to 256 either: at these sizes the routed row
+  passes are a small part of a request, so "cost follows S" buys no time.
+- The branch needs more GPU memory, not less, up to NE = 256, where the two meet. `exr 2` moves the
+  expert index from W's columns into its rows; with lkW at its least (18, for V = 202,048) the
+  routed row passes are then cut at tG = 8 bits, and the routed tables hold NS 2^lkW entries per
+  MoE layer and half: 21.1 GB of buffers per sub-proof against `main`'s 1.7 GB. What it saves, the
+  experts on the GPU, is 9.4 GB per MoE layer at NE 128 in this kit. Above NE 256 the branch's
+  chunks stay at about 55 GB while `main` must hold a layer group's experts; that range is not
+  shown, because `cp_commit` (the same code in both) runs out of GPU memory at NE 512.
+- The same layout makes the opening 3 to 4 times slower than `main`'s: a routed tensor is stored as
+  rectangles of 32 rows, which the walks fold by groups (section 5) but still not as fast as
+  `main`'s long rows.
+- A session's single opening is what `main` already does for a batch: one walk over the weights,
+  whatever the number of requests. What sessions add is a reply longer than one window whose
+  chunks attend to the earlier ones (up to 2^lP + T positions; `main` stops at 2^lt), proved while
+  it is generated. For a reply that fits one window, `main`'s one request is faster and smaller.
+
+What would change the balance: keeping the expert index in W's columns under sparse claims, so that
+the routed tables stay `main`'s size while only S's experts are on the GPU; and the walks back on
+`main`'s layout. Both change the protocol and the verifier; neither is done.

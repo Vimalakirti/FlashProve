@@ -723,7 +723,7 @@ struct Prover {
   int setup_opening();
   int fold_end_for_opening(int which);
   int fold_group_for_opening(int g, const std::vector<int> &unit_kind, const std::vector<int> &unit_layer,
-                             int routed_of = -2);
+                             int routed_of = -2, int only_kind = -1);
   // GPU memory that is idle at a batch's end and is lent to the keeper unit: close_memory.cuh.
   std::vector<std::pair<char *, size_t>> free_at_the_batchs_close(bool during_the_walk, bool in_a_pass = false);
   void hold_the_close_to_its_room();
