@@ -85,7 +85,11 @@ inline int Prover::set_up_the_shared_chain() {
   lin_setup.shown = hf::hf_shown(closer->parameters(), lin_setup.sized.S.fold.columns);
   lin_setup.plan = frame->proof().chains.at(1).plan;
   // plan() sets a keeper's memory sizes from the opened columns and the folded row; until then, 0.
-  const blk::OracleShape &folded = blk::lin_message_u(lin_setup.sized.S).at(0).shape;
+  // The list is kept by value: a reference into the returned temporary would dangle, and the folded
+  // row then counted as 0 bytes (seen as main_rows 0), so that a close whose rooms are not lent
+  // (sparse experts) found no piece for it.
+  const std::vector<blk::OracleNotice> u_messages = blk::lin_message_u(lin_setup.sized.S);
+  const blk::OracleShape &folded = u_messages.at(0).shape;
   const size_t folded_row_bytes = (size_t)folded.main_rows * lin_setup.codes.base[folded.code].ell * sizeof(blk::E);
   for (int i = 0; i < openings; i++)
     if (opening[i].unit->plan(lin_setup.shown, folded_row_bytes)) {
