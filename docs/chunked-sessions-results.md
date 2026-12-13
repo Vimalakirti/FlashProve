@@ -190,6 +190,12 @@ the prover's tables). With sparse experts (both `lean,sparse-experts` and
 rooms), which walks all 39.4 GB once; peak 70.2 GB. Doubling the experts left the chunks' time and
 memory where they were and doubled only what the close reads.
 
+The same 256 positions as one request (section 4's E: the kit with `lt 8`, NE = 128, build m18)
+does not fit on this GPU: with the default memory and with `-memory lean`, set-up leaves 84.4 and
+84.6 of 85.1 GB in use (376 million committed cells, against 107 million at T = 64) and the opening
+runs out of memory; with `-memory lean,sparse-experts` set-up leaves 65.7 GB and the proof's engine
+runs out of memory. As a session of 4 chunks of 64, the same reply length is proved in every memory
+mode above (peak 59.6 to 66.4 GB).
+
 Not shown here: whether these hold at 48 layers, on an H100, with a model's own weights, or with
-another top-k; and the one-shot window of 256 positions at these widths (section 4's E), which runs
-next.
+another top-k.
