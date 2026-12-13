@@ -242,3 +242,66 @@ What this shows, at 4 layers and these widths:
 What would change the balance: keeping the expert index in W's columns under sparse claims, so that
 the routed tables stay `main`'s size while only S's experts are on the GPU; and the walks back on
 `main`'s layout. Both change the protocol and the verifier; neither is done.
+
+## 7. A reply of B x 64 tokens: one request of `main` against B chunks (2026-12-13)
+
+The question: proving a reply of B N tokens (N = 64), is it better to prove it at once after the
+last token, as `main` does, or as B chunks while it is generated? Two numbers per run: the wait
+after the last token (`main`: from the program's `ready` line to the proof's staging, as the reply
+can only be proved once it is whole; a session: from the hand-over of the last chunk to the proofs'
+release, which takes in the last chunk's own proof and the close), and the peak GPU memory
+(`nvidia-smi`, every 200 ms).
+
+What ran. One A100 80 GB; the Maverick-width kit of section 5 (4 layers, NE 128, synthetic
+weights). The reply: 2,048 tokens of the integer model's own first choices (`session_requests.py`,
+run on the GPU), so that every chunk meets the exact-match policy. `main` + cuBLAS (section 6),
+`-memory lean`, one kit per lt = 6 .. 10 (T = BN), each committed by `main`'s `cp_commit`, proving
+the first B N tokens as one request. The branch: build m26 (commit 64fa00ab), the kit with `lP 11`
+(`NAs 4`, `S 44`), `-memory lean`, sessions of B chunks handed over as soon as the previous one was
+proved (`session_test.sh`, GAP 0). Every proof: `cp_verify` (or `cp_verify -session`) exit 0, `YES`.
+One run each; seconds.
+
+| BN | `main`: wait | `main`: peak | `main`: proof | branch: wait (close) | branch: peak, behind each chunk / at the close | branch: bytes |
+|---|---|---|---|---|---|---|
+| 64 | 8.8 | 40.2 GB | 3.6 MB | 9.9 (6.9) * | 66.6 GB * | 5.5 MB |
+| 128 | 6.8 | 40.6 GB | 3.7 MB | 9.6 (7.0) * | 67.3 GB * | 9.7 MB |
+| 256 | 7.3 | 41.4 GB | 3.8 MB | 11.6 (9.3) * | 69.1 GB * | 18.9 MB |
+| 512 | 8.6 | 42.3 GB | 3.9 MB | 19.3 (16.1) | 64.8 / 67.8 GB | 40.7 MB |
+| 1024 | 6.9 | 47.8 GB | 4.2 MB | 40.0 (35.9) | 64.8 / 68.4 GB | 98.0 MB |
+| 2048 | refused: the format holds no request of T = 2048 at these widths (`forest-keys`: lookup keys reach 2^32) | | | 92.4 (86.5) | 64.8 / 73.1 GB | 266 MB |
+
+\* build m24, before chunks were parked: there the memory behind each chunk still rose with B
+(0.4 to 1.9 GB per chunk; 16 chunks ran out of GPU memory).
+
+What this shows:
+
+- `main` has a wall in BN and the branch does not: `main`'s request stops at T = 2^lt = 1024 here
+  (lt 11 and 12 are refused by the format), and its peak grows with T (40.2 -> 47.8 GB). A session
+  proved 2,048 tokens, and with each finished chunk's proof state parked in host memory (commit
+  64fa00ab) the GPU memory behind each chunk is flat: 64.76 GB after chunk 1, 64.84 GB after chunk
+  32. Only the close rises (67.8 -> 73.1 GB from 8 to 32 chunks).
+- But below that wall `main` wins on everything measured. Its wait after the last token is 7-9 s
+  for any BN up to 1024 (a request of 64 to 1024 positions does not fill the GPU), its peak is
+  17-25 GB lower (the `exr 2` tables, section 6), and its proof is 4 MB against 5 MB per chunk.
+- The branch's wait is its close, and the close grows with B: about 0.85 s per KV table in the KV
+  shared chains (14.7 s at B = 16, 27.3 s at 32, of it 62 % in the policy's proof-of-work
+  searches: 10 per table) and second chains that grow as B^2 (14.6 s at B = 16, 52.7 s at 32),
+  because chunk k leaves a claim, with LIN's first part, on each of the k + 1 tables it reads. The
+  same prefix work makes the later chunks slower (2.9 s -> 6.6 s from chunk 0 to chunk 31). The
+  weight walk itself is constant (3.7-4.0 s).
+
+What would remove the growth, in the order of what it saves; each changes the session's protocol
+and so the verifier (they share blocks/frame/session_kv.h):
+
+1. KV-sized codes for LIN on a KV table. It now borrows the weight table's lines: W, 8,192
+   entries, sits in Omega's code (262,144 entries, length 2^22), the folded row in 2^24. One W per
+   (chunk, table) is then 0.14 GB to keep and to test; codes sized to the 64 x 8,192 matrix would cut
+   the B^2 term, the parked state and the KV chains' work by about 30. Needs policy lines (and their
+   stages, from the parameter search) for the KV groups.
+2. One test of all KV tables at the close: the folded rows of the B tables in one group, with one
+   set of drawn positions, so 10 searches in all instead of 10 per table.
+3. One claim per chunk on its prefix instead of one per earlier table (batching the k LIN first
+   parts), which removes the O(k) work per chunk and the B^2 at the close.
+
+Not shown here: generation and proving side by side. GAP 0 assumes that a chunk is generated no
+faster than the previous one is proved (2.7-3.5 s per 64 tokens for the first 16 chunks).
