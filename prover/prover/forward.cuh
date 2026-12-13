@@ -202,8 +202,10 @@ __global__ void k_gemm_naive(const i8 *A, const i8 *B, int *C, int T, int N, int
     C[x] = s;
   }
 }
-// The same product; lda = 0 means K. It goes to cuBLAS unless T < 256 or K is not a multiple of 16
-// (this file's own limits). Not checked: h's CUDA stream must be s. No caller's 32-bit sum overflows
+// The same product; lda = 0 means K. It goes to cuBLAS unless T is below 16 or not a multiple of 4,
+// or K is not a multiple of 16 (this file's own limits). The sums are exact 32-bit integers either
+// way, so the choice changes no result, only the time: a session's chunks (`-session`) have T as
+// small as 64, where the naive kernel takes seconds per request at the head's vocabulary. Not checked: h's CUDA stream must be s. No caller's 32-bit sum overflows
 // under limit_missed()'s rules on H, G, dh and f (prover/common/parameter_file.h).
 // Public source: NVIDIA, cuBLAS documentation (https://docs.nvidia.com/cuda/cublas/),
 // "cublasGemmEx()": the compute type CUBLAS_COMPUTE_32I with CUDA_R_8I operands and a CUDA_R_32I
@@ -212,7 +214,7 @@ __global__ void k_gemm_naive(const i8 *A, const i8 *B, int *C, int T, int N, int
 static inline void prover_gemm(cublasHandle_t h, const i8 *A, const i8 *B, int *C, int T, int N, int K, int acc,
                           cudaStream_t s, int lda = 0) {
   if (!lda) lda = K;
-  if (T < 256 || (K & 15)) {
+  if (T < 16 || (T & 3) || (K & 15)) {
     k_gemm_naive<<<grid_blocks((size_t)T * N), 256, 0, s>>>(A, B, C, T, N, K, acc, lda);
     return;
   }

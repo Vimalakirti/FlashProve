@@ -376,13 +376,15 @@ private:
   size_t sums_room = 0;
 
   // The record's GPU memory that look() scans and a restore may change: all but the weights, their
-  // rooms, the GPU copies (TWINS), laid_once and, for which == 0, memory labelled A_REQUESTS_OWN.
+  // rooms (and the pool of steps under sparse rooms), the GPU copies (TWINS), laid_once and, for which == 0, memory labelled A_REQUESTS_OWN.
   Buffers of_the_record(int which) const {
     Buffers all;
     for (auto &b : fork_memory.device_buffers) {
       auto purpose = fork_memory.purpose_of.find(b.first);
       const char *const p = purpose == fork_memory.purpose_of.end() ? "" : purpose->second;
-      if (!strcmp(p, "rooms for streamed weights") || !strcmp(p, "weights kept on the GPU") || !strcmp(p, TWINS)) continue;
+      if (!strcmp(p, "rooms for streamed weights") || !strcmp(p, "pool of GPU memory for sparse experts") ||
+          !strcmp(p, "weights kept on the GPU") || !strcmp(p, TWINS))
+        continue; // the pool's steps lie under the sparse rooms' experts (weight_stream.cuh, GrowingRoom)
       if (which == 0 && !strcmp(p, A_REQUESTS_OWN)) continue;
       all.push_back({b.first, b.second});
     }

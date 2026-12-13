@@ -189,6 +189,66 @@ __global__ void __launch_bounds__(256) k_fold_window4(const int8_t *__restrict__
     }
   }
 }
+// A routed unit by groups (hcp::routed_groups()): the rectangles of one group share W's rows and
+// lie side by side in its columns, so a group is decoded as one panel and folded in one launch,
+// where hcp::routed_calls() takes two launches for each rectangle (a group of Llama 4 Maverick's
+// gate tensor has 256 rectangles of 32 x 1,024 weights). Panel g of a launch is at
+// planes + g panel: the low bytes of its rows i < Lp (output index x0 + i) at i ld, the high bytes
+// at (Lp + i) ld. Cell (half, low) of W's row y_half(g) + low ys, column c = top ld + q, is byte
+// q of panel row top L + low. For each such row and each cl < 2^lo, adds to
+// acc[(y - base) 2^lo + cl] the sum over the row's columns c = r 2^lo + cl of eg[r] cell(c): the
+// sums of k_fold_window over all of the group's rectangles, each row's in one thread.
+constexpr int GROUPS_A_LAUNCH = 8;
+struct GroupRows {
+  size_t y_lo[GROUPS_A_LAUNCH], y_hi[GROUPS_A_LAUNCH];
+};
+__global__ void __launch_bounds__(256) k_fold_groups(const int8_t *__restrict__ planes, size_t panel, size_t Lp, size_t ld,
+                                                     int L, int tops, size_t ys, int lo, GroupRows gr, int ng, size_t base,
+                                                     const Ext *__restrict__ eg, Ext *__restrict__ acc) {
+  const size_t C = (size_t)1 << lo, per = (size_t)(2 * L) << lo, wr = ld >> lo;
+  for (size_t x = blockIdx.x * (size_t)blockDim.x + threadIdx.x; x < (size_t)ng * per; x += (size_t)gridDim.x * blockDim.x) {
+    const int g = (int)(x / per);
+    const size_t rem = x - (size_t)g * per, cl = rem & (C - 1);
+    const int i = (int)(rem >> lo), half = i >= L, low = half ? i - L : i;
+    const int8_t *p = planes + (size_t)g * panel + (size_t)half * Lp * ld + (size_t)low * ld + cl;
+    blk::lazy::IAcc s = blk::lazy::izero();
+    for (int top = 0; top < tops; top++) {
+      const int8_t *q = p + (size_t)top * L * ld;
+      const size_t r0 = (size_t)top * wr;
+      for (size_t rr = 0; rr < wr; rr++) blk::lazy::imac(s, blk::lazy::iprep(element(eg[r0 + rr])), q[rr << lo]);
+    }
+    const size_t y = (half ? gr.y_hi[g] : gr.y_lo[g]) + (size_t)low * ys;
+    Ext *o = acc + ((y - base) << lo) + cl;
+    *o = ext_of(element(*o) + blk::lazy::ired(s));
+  }
+}
+// For HfColumns: turned[(c - c_first) K + i] = cell i of column c of one group's panel (as for
+// k_fold_groups: i < L the low bytes of row i, L <= i < 2 L the high bytes of row i - L), and 0 for
+// 2 L <= i < K, for c_first <= c < c_first + nc. Requires K % 64 == 0 and nc % 64 == 0. A thread
+// block turns a tile of 64 columns and 64 values of i through shared memory, so that both its reads
+// and its writes are of adjacent bytes (NVIDIA, CUDA C++ Best Practices Guide, "Shared Memory").
+__global__ void __launch_bounds__(256) k_turn_group(const int8_t *__restrict__ planes, size_t Lp, size_t ld, int L, int K,
+                                                    size_t c_first, size_t nc, int8_t *__restrict__ turned) {
+  __shared__ int8_t t[64][64 + 4];
+  const size_t cb = (size_t)blockIdx.x * 64;
+  const int i0 = blockIdx.y * 64;
+  if (cb >= nc) return;
+  for (int e = threadIdx.x; e < 64 * 64; e += blockDim.x) {
+    const int i = i0 + e / 64, cc = e % 64;
+    const size_t c = c_first + cb + cc, top = c / ld, q = c - top * ld;
+    int8_t v = 0;
+    if (i < 2 * L) {
+      const int half = i >= L, low = half ? i - L : i;
+      v = planes[(size_t)half * Lp * ld + (top * L + low) * ld + q];
+    }
+    t[e / 64][cc] = v;
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < 64 * 64; e += blockDim.x) {
+    const int c = e / 64, i = e % 64;
+    turned[(cb + c) * K + i0 + i] = t[i][c];
+  }
+}
 // omega[row] = sum over cl of el[cl] acc[row 2^lo + cl].
 __global__ void k_omega(const Ext *__restrict__ acc, size_t n, int lo, const Ext *__restrict__ el,
                         Ext *__restrict__ omega) {
@@ -527,6 +587,34 @@ struct HfFold : HfPass {
       hcp::internal_error("blocks() needs the rooms, a unit that fits and blocks at a multiple of 16 bytes");
     await_slot(st);
     CK(cudaMemsetAsync(acc, 0, (x.rows << lo) * sizeof(Ext), st));
+    const hcp::RoutedGroups G = hcp::routed_groups(x);
+    if (G.panel_bytes() <= PLANES && lo >= 1 && G.ld % ((size_t)1 << lo) == 0) {
+      const int most = (int)std::min<size_t>(hfp::GROUPS_A_LAUNCH, PLANES / G.panel_bytes());
+      std::vector<hcp::RoutedGroup> batch;
+      auto flush = [&] {
+        hfp::GroupRows gr{};
+        for (size_t g = 0; g < batch.size(); g++) {
+          const hcp::RoutedGroup &r = batch[g];
+          qblocks::decode_planes(qblocks::Where{(const uint8_t *)blocks + r.expert0 * G.outputs * G.per_row * qblocks::block_bytes(type),
+                                                G.per_row, G.in_window, r.sb0, 0, r.x0, (size_t)G.outputs},
+                                 type, (int)G.Lp, G.nS, gains, two_e, planes + g * G.panel_bytes(),
+                                 planes + g * G.panel_bytes() + G.Lp * G.ld, G.ld, st);
+          gr.y_lo[g] = r.y_lo, gr.y_hi[g] = r.y_hi;
+        }
+        const size_t threads = batch.size() * ((size_t)(2 * G.L) << lo);
+        hfp::k_fold_groups<<<hfp::grid(threads), 256, 0, st>>>(planes, G.panel_bytes(), G.Lp, G.ld, G.L, G.tops, (size_t)G.ys, lo,
+                                                              gr, (int)batch.size(), x.off, eg, acc);
+        CK(cudaGetLastError());
+        batch.clear();
+      };
+      hcp::routed_groups_each(x, [&](const hcp::RoutedGroup &r) {
+        batch.push_back(r);
+        if ((int)batch.size() == most) flush();
+      });
+      if (!batch.empty()) flush();
+      out(x.off, x.rows, st);
+      return;
+    }
     hcp::routed_calls(x, [&](const hcp::RoutedCall &c) {
       const uint8_t *from = (const uint8_t *)blocks + c.expert0 * c.outputs * c.per_row * qblocks::block_bytes(type);
       const int nS = c.experts * c.in_window, rows_most = (int)std::min<size_t>(PANEL, PLANES / 512);
@@ -688,6 +776,23 @@ struct HfColumns : HfPass {
   void blocks(const UnitW &x, const void *blocks, int type, const float *gains, float two_e, cudaStream_t st) override {
     if (!planes || !fits(x) || (uintptr_t)blocks % 16 || x.off + x.rows > m0)
       hcp::internal_error("blocks() needs the rooms, a unit that fits and blocks at a multiple of 16 bytes");
+    const hcp::RoutedGroups G = hcp::routed_groups(x);
+    const int GK = (2 * G.L + 63) / 64 * 64;
+    const size_t columns = (size_t)G.tops * G.ld, chunk = std::min(WINDOW, columns);
+    if (G.panel_bytes() <= PLANES && GK <= TERMS && chunk % 64 == 0 && columns % chunk == 0 && chunk * GK <= PLANES) {
+      hcp::routed_groups_each(x, [&](const hcp::RoutedGroup &r) {
+        qblocks::decode_planes(qblocks::Where{(const uint8_t *)blocks + r.expert0 * G.outputs * G.per_row * qblocks::block_bytes(type),
+                                              G.per_row, G.in_window, r.sb0, 0, r.x0, (size_t)G.outputs},
+                               type, (int)G.Lp, G.nS, gains, two_e, planes, planes + G.Lp * G.ld, G.ld, st);
+        lay_digits(hfp::Rows{r.y_lo, r.y_hi, (size_t)G.ys, G.L}, 2 * G.L, GK, st);
+        for (size_t c0 = 0; c0 < columns; c0 += chunk) {
+          hfp::k_turn_group<<<dim3((unsigned)(chunk / 64), (unsigned)(GK / 64)), 256, 0, st>>>(planes, G.Lp, G.ld, G.L, GK, c0, chunk, turned);
+          CK(cudaGetLastError());
+          product(turned, GK, GK, c0, chunk, st);
+        }
+      });
+      return;
+    }
     hcp::routed_calls(x, [&](const hcp::RoutedCall &c) {
       const uint8_t *from = (const uint8_t *)blocks + c.expert0 * c.outputs * c.per_row * qblocks::block_bytes(type);
       const int nS = c.experts * c.in_window, rows_most = (int)std::min<size_t>(PANEL, PLANES / 512);

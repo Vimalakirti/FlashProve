@@ -43,6 +43,13 @@ struct Shape {
   // exr: the parameter file's line exr, or 0 (prover/common/weight_layout.h, ShapeW::exr). With it
   // the routed experts' index has no column bits, and their claims' tables come from the cells.
   int exr = 0;
+  // exr 2 with the weights as blocks: the routed experts' cut tables (tab2), their joins (R2j) and
+  // the routed claims' tables (MTgr, MTdr) hold `slots` experts, not NE: slot s holds the s-th
+  // expert of the request's set S of its MoE layer, in increasing order, and slots after |S| are 0.
+  // With top-1 routing |S| <= T, so slots = min(NE, T). The claims' values are unchanged: off S the
+  // tables are 0 and the claims' expert factor is 0. 0: NE experts, in their own order.
+  int slots = 0;
+  int NS() const { return slots ? slots : NE; }
 };
 struct VD {
   const T *p[4] = {nullptr, nullptr, nullptr, nullptr};
@@ -232,10 +239,11 @@ __global__ void kS_zero(T *o, size_t n) {
 __global__ void kS_one(T *o) {
   o[0] = F::one();
 }
-// o[x] = HV[0] prod_(b < rem) eq(pt[z - 1 - b], bit b of x).
-__global__ void kS_low(const T *HV, const T *pt, int z, int rem, T *o) {
-  GRID_LOOP(x, (size_t)1 << rem) {
-    T r = HV[0];
+// o[x] = HV[x >> rem] prod_(b < rem) eq(pt[z - 1 - b], bit b of x), x < n: a class-'H' group's
+// factor on the bits that its cut leaves, with HV's index highest (as kG_gw, claims_lib.cuh).
+__global__ void kS_low(const T *HV, const T *pt, int z, int rem, size_t n, T *o) {
+  GRID_LOOP(x, n) {
+    T r = HV[x >> rem];
     for (int b = 0; b < rem; b++) r = F::mul(r, kG_eq1(pt[z - 1 - b], (x >> b) & 1));
     o[x] = r;
   }
@@ -288,6 +296,45 @@ __global__ void kS_maskS(T *tab, size_t n, int nk, int NE, int LamM, const u32 *
     const int e = (int)(r % NE), lm = (int)((r / NE) % LamM);
     if (!bits[(size_t)lm * NE + e]) tab[i] = F::zero();
   }
+}
+// exr 2 with slots (Shape::slots): per MoE layer lm, slot_of[lm NE + e] is e's rank in S (-1 off
+// S) and expert_of[lm NS + s] the expert in slot s (-1 after |S|). One thread per layer: NE is small.
+__global__ void kS_slots(const u32 *bits, int LamM, int NE, int NS, int *slot_of, int *expert_of) {
+  const int lm = blockIdx.x * blockDim.x + threadIdx.x;
+  if (lm >= LamM) return;
+  int s = 0;
+  for (int e = 0; e < NE; e++) {
+    const bool on = bits[(size_t)lm * NE + e] != 0 && s < NS;
+    slot_of[(size_t)lm * NE + e] = on ? s : -1;
+    if (on) expert_of[(size_t)lm * NS + s++] = e;
+  }
+  for (; s < NS; s++) expert_of[(size_t)lm * NS + s] = -1;
+}
+// kS_cut from a table over slots: tab[i] for i < n, tab as [limb][lm][e][column] (nk columns, NE
+// experts, LamM layers), from tab2 as [limb][lm][slot][column][xt] (NS slots); 0 off S.
+__global__ void kS_cut_slots(const T *tab2, size_t n, int t, const T *pt, T *tab, int nk, int NE, int LamM, int NS,
+                             const int *slot_of) {
+  GRID_LOOP(i, n) {
+    const size_t col = i % (size_t)nk, r = i / (size_t)nk;
+    const int e = (int)(r % NE), lm = (int)((r / NE) % LamM), limb = (int)(r / ((size_t)NE * LamM));
+    const int s = slot_of[(size_t)lm * NE + e];
+    if (s < 0) {
+      tab[i] = F::zero();
+      continue;
+    }
+    const size_t from = ((((size_t)limb * LamM + lm) * NS + s) * nk + col) << t;
+    T a = F::zero();
+    for (int xt = 0; xt < (1 << t); xt++) {
+      T w = F::one();
+      for (int b = 0; b < t; b++) w = F::mul(w, kG_eq1(pt[t - 1 - b], (xt >> b) & 1));
+      a = F::add(a, F::mul(w, tab2[from + xt]));
+    }
+    tab[i] = a;
+  }
+}
+// o[s] = AV[expert_of[s]], 0 where expert_of[s] is -1: the expert factor in slot order.
+__global__ void kS_gather_slots(const T *AV, const int *expert_of, int NS, T *o) {
+  GRID_LOOP(s, (size_t)NS) o[s] = expert_of[s] < 0 ? F::zero() : AV[expert_of[s]];
 }
 __global__ void kS_join(const T *lo, const T *hi, size_t n, T *o) {
   GRID_LOOP(i, n) o[i] = F::add(lo[i], F::mul(hi[i], F::small(256)));
@@ -458,18 +505,21 @@ struct Shared {
       // With exr the expert's index is class 'A' on rows only (CGrp::ro), so x takes the column
       // bits that e took without it: the row passes of kind 7, 8 and 10 are cut at x's column
       // bits (tG, tD), and the routed claims' tables come from them (mode 1).
-      auto eG = [&](size_t stride) {
-        CGrp q = c_grp("e", NE, s.exr ? 'A' : 'L', stride);
+      auto eG = [&](size_t stride, size_t R) {
+        CGrp q = c_grp("e", R, s.exr ? 'A' : 'L', stride);
         q.ro = s.exr != 0;
         return q;
       };
-      mk(7, 7, {c_grp("kk", d, 'L', fe), eG(d * fe), c_grp("x", fe, 'H', 1)}, false);
-      mk(10, 10, {c_grp("kk", fe, 'L', d), eG(fe * d), c_grp("x", d, 'H', 1)}, false);
+      const size_t NS = s.NS(); // the routed tables' experts: see Shape::slots
+      mk(7, 7, {c_grp("kk", d, 'L', fe), eG(d * fe, NE), c_grp("x", fe, 'H', 1)}, false);
+      mk(10, 10, {c_grp("kk", fe, 'L', d), eG(fe * d, NE), c_grp("x", d, 'H', 1)}, false);
       tG = M[7].u.g[2].take;
       tD = s.exr ? M[10].u.g[2].take : 0;
-      if (s.exr && ((tG && (fe >> c_tz(fe)) != 1) || (tD && (d >> c_tz(d)) != 1))) {
+      // Kind 10's cut index d need not be a power of two: the row pass over blocks takes its pieces
+      // (BlockWeights::row_pass()); the row jobs over cells (g_walk_stack()) still need one.
+      if (s.exr && ((tG && (fe >> c_tz(fe)) != 1) || (tD && c_tz(d) < tD))) {
         printf("policy: with the line exr, this prover cuts a routed row pass only where the cut index (fe for kinds 7 and "
-               "8, d for kind 10) is a power of two\n");
+               "8) is a power of two, and (d for kind 10) has as many factors 2 as the cut has bits\n");
         exit(2);
       }
       if (!s.exr && M[10].u.g[2].take) {
@@ -481,24 +531,24 @@ struct Shared {
       CUnit t;
       t.X = 7;
       t.nlw = 2;
-      t.g = {c_grp("kk", d, 'L', (size_t)1 << tG), eG(d << tG), c_grp("x'", (size_t)1 << tG, 'H', 1)};
+      t.g = {c_grp("kk", d, 'L', (size_t)1 << tG), eG(d << tG, NS), c_grp("x'", (size_t)1 << tG, 'H', 1)};
       t.lay(s.lkW);
       MTgr.setup(t);
       CUnit t2;
       t2.X = 10;
       t2.nlw = 2;
-      t2.g = {c_grp("kk", fe, 'L', (size_t)1 << tD), eG(fe << tD), c_grp("x'", (size_t)1 << tD, 'H', 1)};
+      t2.g = {c_grp("kk", fe, 'L', (size_t)1 << tD), eG(fe << tD, NS), c_grp("x'", (size_t)1 << tD, 'H', 1)};
       t2.lay(s.lkW);
       MTdr.setup(t2);
       for (int q = 0; q < 2; q++) {
-        tab2[q] = dalC<T>(((size_t)2 * s.LamM * NE * d) << tG);
+        tab2[q] = dalC<T>(((size_t)2 * s.LamM * NS * d) << tG);
         phiL[q] = dalC<T>(fe >> tG);
       }
       if (s.exr) {
-        tab2[2] = dalC<T>(((size_t)2 * s.LamM * NE * fe) << tD);
+        tab2[2] = dalC<T>(((size_t)2 * s.LamM * NS * fe) << tD);
         phiL[2] = dalC<T>(d >> tD);
       }
-      R2j = dalC<T>(std::max((NE * d) << tG, (NE * fe) << tD));
+      R2j = dalC<T>(std::max((NS * d) << tG, ((s.exr ? NS : NE) * fe) << tD));
     }
     {
       CUnit e;
@@ -617,6 +667,10 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
   // prover/prover/layer_fork.h); null otherwise. Off S the tri panels' tables are 0 and the
   // routed claims' expert factor is 0.
   const u32 *sbits = nullptr;
+  // With Shape::slots: the slot maps of this request's S (kS_slots), and the routed claims' expert
+  // factor in slot order (HEs_[a], from HE_[a]).
+  int *slot_of = nullptr, *expert_of = nullptr;
+  std::vector<T *> HEs_;
   In in;
   Shape s;
   std::vector<Blk> bl;
@@ -1002,6 +1056,11 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
     HK.assign(NV, nullptr);
     PK.assign(NV, nullptr);
     HE_.assign(NV, nullptr);
+    HEs_.assign(NV, nullptr);
+    if (s.slots && !slot_of) {
+      slot_of = dalC<int>((size_t)s.LamM * s.NE);
+      expert_of = dalC<int>((size_t)s.LamM * s.NS());
+    }
     PE_.assign(NV, nullptr);
     auto facX = [&](CFacD &fd, const std::string &sg, long long x0, size_t R) {
       const int c = callOf(sg), z = c_tz(R), o = (int)(R >> z);
@@ -1096,7 +1155,11 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
         c.mapT = X == 10 ? &SH->MTdr : &SH->MTgr;
         c.dT = c.mapT->desc();
         c.dT.f[0] = c.d.f[0];
-        c.dT.f[1] = c.d.f[1];
+        if (s.slots) { // the table's layout has NS slots: the factor in slot order (run_merge)
+          HEs_[a] = dalC<T>(s.NS());
+          c.dT.f[1].AV = HEs_[a];
+        } else
+          c.dT.f[1] = c.d.f[1];
         c.dT.f[2].HV = SH->one;
         c.dT.f[2].pt = c.d.f[2].pt;
       } else
@@ -1216,7 +1279,7 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
       if (!b.tri || !cuts(b.kind) || b.lamM) continue;
       const CFacD &x = cl[a].d.f[2];
       const size_t R = b.kind == 10 ? s.d : s.fe;
-      kS_low<<<grid_blocks(R >> cut(b.kind)), 256>>>(x.HV, x.pt, x.z, x.z - cut(b.kind), phiLow(b.kind));
+      kS_low<<<grid_blocks(R >> cut(b.kind)), 256>>>(x.HV, x.pt, x.z, x.z - cut(b.kind), R >> cut(b.kind), phiLow(b.kind));
     }
   }
   // phiE(q) is valid only after preE(), which fills it if NV > iE(). Both buffers: see struct In.
@@ -1234,7 +1297,11 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
       const Blk &b = bl[clBI[a].first];
       if (!b.tri || !cuts(b.kind) || b.lamM) continue;
       const size_t n = in.ntab[b.kind];
-      kS_cut<<<grid_blocks(n), 256>>>(tab2(b.kind), n, cut(b.kind), cl[a].d.f[2].pt, in.tabw[b.kind]);
+      if (s.slots)
+        kS_cut_slots<<<grid_blocks(n), 256>>>(tab2(b.kind), n, cut(b.kind), cl[a].d.f[2].pt, in.tabw[b.kind],
+                                              b.kind == 10 ? s.fe : s.d, s.NE, s.LamM, s.NS(), slot_of);
+      else
+        kS_cut<<<grid_blocks(n), 256>>>(tab2(b.kind), n, cut(b.kind), cl[a].d.f[2].pt, in.tabw[b.kind]);
     }
     // exr 2: the tri panels read B = 0 for each expert outside S (their A is 0 there too, as the
     // selector is): so the panel's end value is a claim on the experts of S only.
@@ -1346,9 +1413,11 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
       const CUnit &u = cl[a].map->u;
       const CGrp &k = u.g[u.X == 0 ? 2 : 0];
       kG_facE<<<1, 64>>>(rs, b.wy, k.z, (int)(k.R >> k.z), HK[a], PK[a]);
-      if (b.tri && s.exr)
+      if (b.tri && s.exr) {
         kS_facA<<<grid_blocks(s.NE), 256>>>(rs + b.wy, b.wi, s.NE, sbits ? sbits + (size_t)b.lamM * s.NE : nullptr,
                                             HE_[a]);
+        if (s.slots) kS_gather_slots<<<grid_blocks(s.NS()), 256>>>(HE_[a], expert_of + (size_t)b.lamM * s.NS(), s.NS(), HEs_[a]);
+      }
       else if (b.tri)
         kG_facE<<<1, 64>>>(rs + b.wy, b.wi, u.g[1].z, 1, HE_[a], PE_[a]);
     }
@@ -1363,7 +1432,7 @@ struct Fork { // one layer sub-proof's state for SCH, its weight claims and thei
           kS_join<<<grid_blocks((size_t)b.ni * b.sB), 256>>>(b.lo[0], b.hi[0], (size_t)b.ni * b.sB, H.R2j);
         else {
           const int t = cut(b.kind);
-          const size_t n = ((size_t)b.ni * b.sB) << t, n1 = (in.ntab[b.kind] / 2) << t;
+          const size_t n = ((size_t)s.NS() * b.sB) << t, n1 = ((size_t)s.LamM * s.NS() * b.sB) << t;
           kS_join<<<grid_blocks(n), 256>>>(tab2(b.kind) + b.lamM * n, tab2(b.kind) + n1 + b.lamM * n, n, H.R2j);
         }
       }

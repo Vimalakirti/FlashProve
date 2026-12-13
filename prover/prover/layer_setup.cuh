@@ -86,6 +86,17 @@ inline int Prover::g_setup_layout(int g) {
       K.g.routed_wanted = [this](int l) {
         weight_stream.layer_ready(l);
       };
+      if (weight_stream.sparse_experts)
+        // After routing: the experts of this request's tokens are the ones its forward pass reads.
+        K.g.experts_wanted = [this](int l, const int *es, cudaStream_t s) {
+          std::vector<int> chosen((size_t)NT);
+          CK(cudaMemcpyAsync(chosen.data(), es, chosen.size() * sizeof(int), cudaMemcpyDeviceToHost, s));
+          CK(cudaStreamSynchronize(s));
+          std::vector<unsigned char> flags((size_t)NE, 0);
+          for (int e : chosen)
+            if (e >= 0 && e < NE) flags[(size_t)e] = 1;
+          weight_stream.want(l, flags.data());
+        };
       weight_stream.down_is_asked_for_apart = true; // `layer_ready` may skip the down tensor
       K.g.routed_down_wanted = [this](int l) {
         weight_stream.layer_down_ready(l);

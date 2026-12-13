@@ -746,6 +746,12 @@ inline int Prover::g_walk_stack(int g) {
     s8.NE = NE;
     s8.lkW = lkW;
     s8.exr = (int)policy.value("exr");
+    // exr 2 with every routed tensor as blocks: the routed tables over slots (Shape::slots). With
+    // top-1 routing a MoE layer's set S has at most T experts.
+    bool blocks = s8.exr == 2;
+    for (int gg = 0; blocks && gg < NGr; gg++)
+      for (int kind : {7, 8, 10}) blocks = blocks && weights->has_row_pass(kind, gg);
+    s8.slots = blocks && NT < NE ? NT : 0;
     s8.L = Lr;
     s8.V = Vv;
     gs::Fork P;
@@ -797,6 +803,12 @@ inline int Prover::g_walk_end(int g) {
   if (mo) {
     for (auto &w : K.wk) {
       if (w.kind == 7 || w.kind == 8 || (w.kind == 10 && SHg.s.exr)) {
+        const size_t R = w.kind == 10 ? d : fe;
+        if (Q.GS.cut(w.kind) && (R & (R - 1)) && !weights->has_row_pass(w.kind, g)) {
+          printf("policy: with the line exr, this prover cuts a routed row pass over weights without blocks only where the "
+                 "cut index (fe for kinds 7 and 8, d for kind 10) is a power of two: give the weights as blocks\n");
+          exit(2);
+        }
         for (int p = 0; p < w.lm.n; p++) {
           RowJob j;
           j.N = 1;

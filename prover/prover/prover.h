@@ -583,6 +583,7 @@ struct Prover {
   std::vector<blk::u8> session_file;
   int session_kv_table(Slot &s);   // the chunk's forward pass and its KV table, before its first chain
   int session_kv_close();          // the KV tables' shared chains and the session's file
+  std::vector<blk::u8> session_file_bytes(const std::vector<blk::u8> &weight_shared) const;  // header | weight table's shared chain | KV chains
   void session_binds(BatchBinds &binds, const blk::IndexName *table);
   void session_member_kv(Slot &s); // the ties' rows on the chunk's KV table: chain_member_and_seal()
   void session_kv_end();

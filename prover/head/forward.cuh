@@ -32,7 +32,7 @@
    Scheduling" (its code sample's sum by halving: k_head_price); "Warp Shuffle Functions"
    (__shfl_down_sync(): k_head_chosen). NVIDIA Technical Blog, "CUDA Pro Tip: Write Flexible Kernels
    with Grid-Stride Loops" (GRID_LOOP). The products use `prover_gemm`, which calls cuBLAS's `cublasGemmEx`
-   or, for T < 256 or a d that is not a multiple of 16, its own kernel. Logits recomputed, not
+   or, for T below 16 or not a multiple of 4, or a d that is not a multiple of 16, its own kernel. Logits recomputed, not
    stored: Wijmans et al., arXiv:2411.09009; Chen et al., arXiv:1604.06174.
    See also, for the kernels' CUDA functions: NVIDIA, CUDA Programming Guide, "C/C++ Language
    Extensions",

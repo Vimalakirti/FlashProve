@@ -91,7 +91,60 @@ earlier chunks' keys and values instead of a fixed window.
   columns), so a claim restricted to S has g supported on S's rows, and `W_c`, the merge's `T_a`
   and everything before LIN read only routed experts. This changes the committed format (11.5),
   so it is a new commitment mode, chosen in the parameter file and checked by `cp_verify`.
-- **Loading.** `weight_stream` loads only the experts in the union of the batch pass's S.
+- **Loading.** `weight_stream` loads only the experts in the union of the batch pass's S
+  (3.1.1).
+
+### 3.1.1 What a chunk's proof holds of the experts (prover only; no format change)
+
+Under `exr 2` a chunk's proof reads only the experts of S. With the changes below, the prover's
+copies to the GPU and its memory follow S too, until the close, whose walks read every weight once
+per session:
+
+- **Copies follow S** (`cp_prove -memory ...,sparse-experts`, `prover/prover/weight_stream.cuh`).
+  A routed experts' buffer gets, in a turn, only the experts that its tokens use (forward pass:
+  from the routing, `ForwardPass::experts_wanted`) or that S names (row passes:
+  `WeightStream::want()`), by `top_up()`: each run of wanted experts not yet present is copied
+  tensor by tensor (an expert is contiguous in each routed tensor). Outside turns (the close's
+  walks) every expert is wanted, so a buffer that still holds a turn's unit gets the rest first.
+- **Memory follows S.** A sparse buffer reserves addresses for all NE experts but backs them with
+  GPU memory only under the experts present, in steps of 2 MiB (CUDA virtual memory:
+  `cuMemCreate`/`cuMemMap`), at their usual addresses, so no kernel changes. When the buffer's next
+  unit comes, its steps are zeroed, unmapped and given back to the driver. A mapped step is in
+  `fork_memory`'s record, so the wipe at the end reaches it; a sparse buffer is never lent to the
+  opening (`room()`), and set-up unmaps each buffer once its unit is copied to the host.
+- **No reload between chunks** (`-memory experts-by-layer,experts-rooms=N,sparse-experts`, N at
+  least the number of MoE layers, up to 64). Each MoE layer keeps its own buffer, which never
+  changes tenant within a batch: a chunk copies only the experts that no earlier chunk of the
+  session used, and the GPU holds their union.
+- **Routed tables over slots** (`prover/head/stack.cuh`, `Shape::slots`). Under `exr 2` the expert
+  index takes no column bits, so the row passes of kinds 7, 8 and 10 are cut at tG = lkW - log2(d)
+  bits of the output (8 at Maverick's widths), and their tables `tab2` hold 2 LamM NE d 2^tG
+  entries: 32 GB for kinds 7 and 8 at d = 5,120, NE = 128, LamM = 2, though only S's rows are not
+  zero. Now `tab2`, its joins `R2j` and the routed claims' table layouts (`MTgr`, `MTdr`) hold
+  `slots` = min(NE, T) experts (top-1 routing: |S| <= T): slot s is the s-th expert of S
+  (`kS_slots`), the row pass writes an expert's sums at its slot, `kS_cut_slots` puts them back at
+  their experts for the panels, and the claims' expert factor is gathered into slot order
+  (`kS_gather_slots`). The claims' values are the same sums, so the proof does not change.
+- **Small chunks take the fast products** (`prover/prover/forward.cuh`, `prover_gemm()`). The
+  forward pass's products of signed bytes went to a one-thread-per-sum kernel for T < 256; at
+  T = 64 the head's three sweeps over a vocabulary of 202,048 then took 5.7 s per chunk at
+  Maverick's widths. They now go to cuBLAS for any T that is a multiple of 4 and at least 16. The
+  sums are exact 32-bit integers either way: no result changes.
+- **The close's walks by groups** (`prover/hash_commitment/hf_passes.cuh`,
+  `hcp::routed_groups()`). A routed tensor is stored in W as rectangles (32 x 1,024 weights for a
+  gate tensor at Maverick's widths), and both walks decoded and folded them one by one, two to five
+  launches each: 164 thousand pairs of launches for one tensor. The rectangles that share W's rows
+  lie side by side in its columns, so a group of them is decoded as one panel and folded in one
+  launch (u, omega), or turned and multiplied in a few products of 2^15 columns (the drawn columns).
+  The same sums, regrouped: the prover's own test of the opened columns' nodes against the stored
+  ones ([hc-own-node]) and cp_verify check them.
+- **The close holds one layer's experts at a time.** With `sparse-experts` a walk loads each unit of
+  experts at its turn and gives its memory back once the keeper has it (`WeightStream::pass()`);
+  before, set-up's first loads mapped every buffer at once, so a model whose experts do not fit
+  beside the prover's tables failed at the close although every chunk fitted.
+- **A cut index that is not a power of two.** Kind 10's cut index is d; at d = 5,120 = 5 * 2^10
+  the cut takes bits z - t .. z - 1 of the output (class 'H'), and the row pass over blocks runs each
+  of the d >> z pieces separately (`BlockWeights::row_pass()`), adding the pieces' sums.
 
 ### 3.2 A session is one batch; the opening is deferred to its end
 
@@ -195,7 +248,10 @@ one of 11.3.
   writes chunk k's proof file (tag `CPCK`) to `out/<k>.proof` and the session's file to `out/session`
   at the close; `cp_verify -session CONFIG IVK <dir> J` reads `<k>.req`, `<k>.y` and `<k>.chunk` (the
   proof file, renamed) for k < J, and `session`, and checks them with `check_session`. A session's
-  chunk k stands at place k of the weight table's binding tree too (`BatchOpening::put_at`).
+  chunk k stands at place k of the weight table's binding tree too (`BatchOpening::put_at`). All
+  chunks stand in that one tree, so the weight table's shared chain is the same for all of them:
+  it is stored once, in the session's file (head, the weight table's shared chain, then the KV
+  tables' shared chains), not in each chunk's file; each chunk's second chain follows it.
 
 ### 3.5 Y-lite: the routed experts in slot space (protocol, milestone 6; in progress)
 
@@ -356,7 +412,9 @@ Not done, and what it takes:
 - **Hiding the experts (section 4, Y-lite).** `exr 2` shows S, the set of experts that each
   request's tokens use per MoE layer, to every holder of the proof.
 - **The SCH stack sumcheck still runs over all NE experts** in `exr 2`: the entries off S are zero
-  but the panels are NE wide. Compacting them to |S| goes with Y-lite's slot space.
+  but the tri panels are NE wide (NE x d entries per MoE layer, 6.6e5 at Maverick's widths, small
+  next to the row passes over S). Compacting the panels themselves changes the format and goes with
+  Y-lite's slot space; the prover's large routed tables are already over slots (3.1.1).
 - **Session key without the requests.** The first key no longer hashes the requests' words, so
   the hedge against repeated system bytes (`prover/batch_keys_held.h`) no longer covers them; the
   process key stays in memory for the whole session. The known answers of the key schedule

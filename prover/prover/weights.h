@@ -57,13 +57,17 @@ struct Weights {
   // steps may still request the cells.
   virtual bool has_row_pass(int kind, int group) const { return false; }
   // Writes table[limb][layer][expert][input column]: the sum over the outputs of phi[output] times
-  // the weight's limb. `T`: an extension-field element. With cut > 0, the outputs form 2^cut equal
-  // runs, phi is applied to each run, and a column's 2^cut sums are adjacent in `table`. `scratch`
+  // the weight's limb. `T`: an extension-field element. With cut > 0, the outputs' bits z - cut ..
+  // z - 1 (2^z the largest power of two that divides their number) choose one of 2^cut runs, phi
+  // (of the other bits, those from z up highest) is applied to each run, and a column's 2^cut sums
+  // are adjacent in `table`; with a power of two outputs the runs are equal and consecutive. `scratch`
   // has row_pass_scratch() bytes. If only_layer is not negative, only the sums of that layer's
   // tensor are written, at their positions in the group's table. If `on` is not null (exr 2), for a
   // routed kind only the experts e with on[lm NE + e] nonzero are read and written, lm the MoE
-  // layer's number in the group; the others' sums are left as they were.
+  // layer's number in the group; the others' sums are left as they were. If `slots` is not 0 (with
+  // `on`), a routed kind's table holds `slots` experts per MoE layer, not NE: expert e's sums go to
+  // its rank among the experts of `on` in its layer (prover/head/stack.cuh, Shape::slots).
   virtual void row_pass(int kind, int group, int cut, const T *phi, T *table, void *scratch, cudaStream_t stream,
-                        int only_layer = -1, const unsigned char *on = nullptr) const {}
+                        int only_layer = -1, const unsigned char *on = nullptr, int slots = 0) const {}
   virtual size_t row_pass_scratch() const { return 0; }
 };

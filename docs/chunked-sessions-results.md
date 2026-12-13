@@ -151,3 +151,45 @@ BUILD=<measuring build> PLAIN=<target_small_f2_exr2 work folder> LONG=<..._lp8 w
 The work folders come from `prover/examples/run_target_example.sh <kit> <folder>`. The runs here
 are in `bench_J4.log`, `bench_reps.log` and `bench_ED.log` of the measuring machine, not in this
 repository.
+
+## 5. At Maverick's widths (4 layers, A100 80 GB, 2026-12-13)
+
+What ran. A kit with Llama 4 Maverick's widths (d = 5,120, f = 16,384, expert width 8,192,
+V = 202,048) and 4 layers, 2 of them MoE layers, under `exr 2`, T = 64, synthetic weights
+(`made-up-blocks`): NE = 128 experts (20.6 GB of weights), and the same with NE = 256 (39.4 GB).
+A session of 4 chunks, drawn from 1, 4, 16 and 64 distinct tokens, so that S grows from chunk to
+chunk; each chunk's proof was checked with `cp_verify` (all `YES`). One run of each, on one A100
+(80 GB); single runs, so a difference of a few tenths of a second is noise. Builds: m16 before the
+changes below, m18 after (both test builds; the m18 one-shot proof of the NE = 128 kit: `YES`,
+`proof of work: up to 32 bits counted in 49 rounds; with it the least round has 128.00 bits, without
+it 96.23 bits`).
+
+Per chunk and per close, NE = 128 (seconds; "sparse" is `-memory lean,sparse-experts`):
+
+| | chunk 0 | chunk 1 | chunk 2 | chunk 3 | close |
+|---|---|---|---|---|---|
+| resident, m16 | 10.40 | 9.08 | 9.22 | 9.59 | 45.97 |
+| resident, m18 | 3.03 | 1.57 | 2.16 | 2.43 | 12.04 |
+| sparse, m18 | 1.06 | 1.87 | 1.05 | 2.42 | 16.88 |
+| experts copied by sparse, GB | 0.147 | 0.440 | 1.762 | 3.473 | |
+
+What made the difference, by measurement (design 3.1.1): the head's sweeps over the vocabulary
+took 5.7 s of each chunk in the one-thread-per-sum product kernel that T < 256 selected (now
+cuBLAS); the close's two walks took 18.3 s and 26.3 s, nearly all of it in launches for single
+rectangles of the routed tensors (now by groups: the one-shot request's walk 44.5 s -> 9.5 s).
+
+GPU memory, NE = 128: during the chunks 49.5 GB growing to 56.2 GB with sparse (the experts of S
+so far), 68.2 to 68.9 GB resident; the peak of the whole run 59.6 GB with sparse, 66.4 GB resident.
+Of the 49.5 GB, the routed tables over slots take 21.7 GB (they scale with min(NE, T)), other
+prover buffers 8.9 GB, the vocabulary's weights 6.2 GB and the sub-proofs' slab 5.4 GB.
+
+NE = 256, m18: resident and lean ran out of GPU memory in chunk 0 (all experts do not fit beside
+the prover's tables). With sparse experts (both `lean,sparse-experts` and
+`experts-by-layer,experts-rooms=8,sparse-experts`): every chunk `YES`; chunks 1.06, 0.85, 2.30 and
+2.62 s; memory during the chunks 50.3 to 57.5 GB, as at NE = 128; close 29.7 s (33.3 s with layer
+rooms), which walks all 39.4 GB once; peak 70.2 GB. Doubling the experts left the chunks' time and
+memory where they were and doubled only what the close reads.
+
+Not shown here: whether these hold at 48 layers, on an H100, with a model's own weights, or with
+another top-k; and the one-shot window of 256 positions at these widths (section 4's E), which runs
+next.

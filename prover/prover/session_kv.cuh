@@ -230,13 +230,15 @@ inline void Prover::session_binds(BatchBinds &binds, const blk::IndexName *table
 }
 
 // At the session's close, after every chunk's first chain: each KV table's binding tree (chunk k at
-// place k) and shared chain, which together make the session's file.
+// place k) and shared chain. The session's file: header | the weight table's shared chain (once for
+// all chunks, not in their files) | these chains (session_file_bytes()).
 inline int Prover::session_kv_close() {
   const blk::SessionConfigured &sf = *session_frame;
   const double t0 = epoch();
-  blk::Writer sfile;
-  blk::write_head(sfile, blk::TAG_SESSION);
+  blk::Writer sfile;  // the KV shared chains; end_the_batch() puts the header and the weight table's shared chain before them
   const size_t J = kv_tables.size();
+  double work_s = 0;  // seconds in the proof-of-work search, for -measure
+  unsigned work_rounds = 0;
   for (size_t k = 0; k < J; k++)
     if (batch.slot[k].part.chunk != (int)k) {
       printf("internal error: slot %zu does not hold chunk %zu\n", k, k);
@@ -250,8 +252,12 @@ inline int Prover::session_kv_close() {
     const blk::LinPublic x = blk::bind_kv_shared(*t.b, sf, t.name, t.binding->root());
     // Proof of work on the batch's GPU engine, as the weight table's chains do (prover/prover/isk.cuh).
     blk::EngineGpu *engine = opening_of_the_batch->engine.get();
-    t.chn = std::make_unique<blk::ProverRounds>(*t.b, blk::Digest{}, sfile,
-                                                [engine](const blk::ChainPrefix &p, unsigned bits) { return engine->search_nonce(p, bits); });
+    t.chn = std::make_unique<blk::ProverRounds>(*t.b, blk::Digest{}, sfile, [engine, &work_s, &work_rounds](const blk::ChainPrefix &p, unsigned bits) {
+      const double w0 = epoch();
+      const auto nonce = engine->search_nonce(p, bits);
+      work_s += epoch() - w0, work_rounds++;
+      return nonce;
+    });
     t.P = std::make_unique<blk::ProverContext>(x.codes, *t.chn, *opening_of_the_batch->engine, *batch.coins);
     blk::lin_shared_prove(*t.P, x, blk::TableTest::ONE_TIME, *t.index, std::move(t.begun), t.shared);
     blk::lin_shared_tests_prove(*t.P, x, t.shared);
@@ -265,8 +271,20 @@ inline int Prover::session_kv_close() {
     batch.slot[r].part.kv_path = path.bytes();
   }
   session_file = sfile.bytes();
-  if (args.measure) (void)closed_front.say_closed("measure: session close: %zu KV shared chains in %.3f s, the session's file %zu bytes\n", kv_tables.size(), epoch() - t0, session_file.size());
+  if (args.measure)
+    (void)closed_front.say_closed("measure: session close: %zu KV shared chains in %.3f s (of it %.3f s in %u proof-of-work searches), their bytes %zu\n", kv_tables.size(), epoch() - t0, work_s,
+                                  work_rounds, session_file.size());
   return 0;
+}
+
+// The session's file (blocks/frame/session_kv.h): header, the weight table's shared chain, the KV
+// tables' shared chains.
+inline std::vector<blk::u8> Prover::session_file_bytes(const std::vector<blk::u8> &weight_shared) const {
+  blk::Writer w;
+  blk::write_head(w, blk::TAG_SESSION);
+  w.put_bytes(weight_shared.data(), weight_shared.size());
+  w.put_bytes(session_file.data(), session_file.size());
+  return w.bytes();
 }
 
 // Frees the KV tables at the batch's end; zeroes their matrices.

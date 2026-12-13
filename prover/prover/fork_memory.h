@@ -837,7 +837,8 @@ struct ForkMemory {
     printf(" not accounted for by the prover %.3f\n", ((double)in_use - (double)recorded - (double)others) / 1e9);
     LedgerTotals totals;
     totals.in_use = in_use;
-    totals.rooms = sum.count("rooms for streamed weights") ? sum["rooms for streamed weights"] : 0;
+    totals.rooms = (sum.count("rooms for streamed weights") ? sum["rooms for streamed weights"] : 0) +
+                   (sum.count("pool of GPU memory for sparse experts") ? sum["pool of GPU memory for sparse experts"] : 0);
     totals.in_no_record = in_use > recorded + others ? in_use - recorded - others : 0;
     return totals;
   }
@@ -945,7 +946,8 @@ struct ForkMemory {
       if (!ok) break;
       auto label = purpose_of.find(b.first);
       if (label != purpose_of.end() &&
-          (!strcmp(label->second, "rooms for streamed weights") || !strcmp(label->second, "weights kept on the GPU")))
+          (!strcmp(label->second, "rooms for streamed weights") || !strcmp(label->second, "pool of GPU memory for sparse experts") ||
+           !strcmp(label->second, "weights kept on the GPU")))
         continue;
       sum[0] = sum[1] = 0;
       k_fork_memory_digest<<<1024, 256>>>((const unsigned char *)b.first, b.second, sum);

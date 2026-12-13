@@ -110,4 +110,45 @@ template <class Unit, class F> inline void routed_calls(const Unit &u, F f) {
         }
 }
 
+// The rectangles of routed_calls() that share W's rows: for a fixed (high, eh, kh) they differ only
+// in `top`, whose rectangles hold the output indices (high << out.z) + top L + low, low < L, and
+// the columns top ld .. top ld + ld - 1 (out.cb0 = in.take + expert.take, which routed_fits()
+// requires, makes ld = 2^out.cb0 their width). So a group is one panel of Lp = tops L output
+// indices from x0 on and nS = experts in_window blocks of 256 inputs from sb0 on, and covers the
+// same weights as its rectangles. HfFold::blocks() and HfColumns::blocks() use it.
+struct RoutedGroup {
+  size_t expert0, y_lo, y_hi;
+  int x0, sb0;
+};
+struct RoutedGroups {
+  int L = 0, tops = 0, outputs = 0, per_row = 0, in_window = 0, nS = 0, ys = 0;
+  size_t Lp = 0, ld = 0;
+  size_t panel_bytes() const { return 2 * Lp * ld; } // both bytes of every weight
+};
+template <class Unit> inline RoutedGroups routed_groups(const Unit &u) {
+  const auto &in = u.g[0], &expert = u.g[1], &out = u.g[2];
+  RoutedGroups G;
+  G.L = out.take ? 1 << (out.z - out.take) : (int)out.R, G.tops = 1 << out.take, G.outputs = (int)out.R;
+  G.per_row = (int)(in.R / 256), G.in_window = (1 << in.take) / 256, G.nS = (1 << expert.take) * G.in_window;
+  G.ys = (int)(expert.left * in.left), G.Lp = (size_t)G.tops * G.L, G.ld = (size_t)G.nS * 256;
+  return G;
+}
+template <class Unit, class F> inline void routed_groups_each(const Unit &u, F f) {
+  const auto &in = u.g[0], &expert = u.g[1], &out = u.g[2];
+  const int rest = out.z - out.take;
+  const size_t highs = out.take ? out.R >> out.z : 1;
+  const int in_window = (1 << in.take) / 256;
+  RoutedGroup r;
+  for (size_t high = 0; high < highs; high++)
+    for (size_t eh = 0; eh < expert.left; eh++)
+      for (size_t kh = 0; kh < in.left; kh++) {
+        r.expert0 = eh << expert.take;
+        r.x0 = (int)(high << out.z);
+        r.sb0 = (int)(kh * in_window);
+        r.y_lo = u.off + ((high << rest) * expert.left + eh) * in.left + kh;
+        r.y_hi = u.off + ((out.left + (high << rest)) * expert.left + eh) * in.left + kh;
+        f(r);
+      }
+}
+
 } // namespace hcp

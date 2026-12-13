@@ -94,6 +94,19 @@ inline int Prover::g_commit(int g) {
     }
 #endif
     Q.hbits.assign(h.begin(), h.end());
+    // The slot maps of S (prover/head/stack.cuh, Shape::slots), from the bits that the proof uses.
+    if (Q.GS.s.slots) {
+      for (int lm = 0; lm < LamM; lm++) {
+        int k = 0;
+        for (int e = 0; e < NE; e++) k += h[(size_t)lm * NE + e] != 0;
+        if (k > Q.GS.s.slots) {
+          printf("internal error: group %d's set of experts has %d in a MoE layer, more than the %d slots of its tables\n", g, k,
+                 Q.GS.s.slots);
+          exit(4);
+        }
+      }
+      gs::kS_slots<<<1, 64>>>(Q.sbits, LamM, NE, Q.GS.s.slots, Q.GS.slot_of, Q.GS.expert_of);
+    }
   }
   stage_clock.at(StageClock::Commit);
   if (g == 0) layer_lie_words(NGr);
@@ -202,7 +215,7 @@ inline int Prover::g_weight_tables(int g) {
       }
       const bool cut = Q.cut_of(q.kind);
       weights->row_pass(q.kind, g, cut ? Q.GS.cut(q.kind) : 0, cut ? Q.GS.phiLow(q.kind) : q.phi, cut ? Q.GS.tab2(q.kind) : q.tab,
-                        row_pass_scratch, cudaStreamPerThread, -1, Q.on());
+                        row_pass_scratch, cudaStreamPerThread, -1, Q.on(), cut ? Q.GS.s.slots : 0);
       continue;
     }
     const i8 *cells = weights->cells_in_place(q.kind, g);
@@ -221,6 +234,17 @@ inline int Prover::g_weight_tables(int g) {
       }
     }
   }
+  if (!routed.empty() && weight_stream.sparse_experts) {
+    // The row passes read the experts of S only (Q.on(), `exr 2`: [MoE layer of the group][expert]);
+    // without S, all of them.
+    int lm = -1, last = -1;
+    for (int e = weight_stream.experts_of(g).first; e < weight_stream.experts_of(g).second; e++) {
+      const int l = weight_stream.layer_of_experts(e);
+      if (l < 0 || l == last) continue;
+      last = l, lm++;
+      weight_stream.want(l, Q.on() ? Q.on() + (size_t)lm * NE : nullptr);
+    }
+  }
   for (int i = 0; !routed.empty() && i < weight_stream.experts_of(g).second - weight_stream.experts_of(g).first; i++) {
     const int e = weight_stream.use_of(g, i); // in the stream's own order
     weight_stream.experts_ready(e);
@@ -229,7 +253,7 @@ inline int Prover::g_weight_tables(int g) {
       const bool cut = Q.cut_of(q->kind);
       weights->row_pass(q->kind, g, cut ? Q.GS.cut(q->kind) : 0, cut ? Q.GS.phiLow(q->kind) : q->phi,
                         cut ? Q.GS.tab2(q->kind) : q->tab, row_pass_scratch, cudaStreamPerThread,
-                        weight_stream.layer_of_experts(e), Q.on());
+                        weight_stream.layer_of_experts(e), Q.on(), cut ? Q.GS.s.slots : 0);
     }
     weight_stream.experts_used(e);
   }

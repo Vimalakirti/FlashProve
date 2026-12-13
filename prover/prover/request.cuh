@@ -125,13 +125,28 @@ inline void Prover::forward_and_counts(int g) {
       return row >= 0 && row < d && token >= 0 && token < NT ? K.g.xs(0) + row * NT + token : nullptr;
     });
   }
+  // -measure: the forward pass, the lookups' counts and their bit planes, timed on the stream.
+  static cudaEvent_t ev[4] = {};
+  if (args.measure && !ev[0])
+    for (cudaEvent_t &e : ev) CK(cudaEventCreate(&e));
+  if (args.measure) CK(cudaEventRecord(ev[0], cudaStreamPerThread));
   K.g.forward(1); // its range flags go to errf (begin_request())
   fork_memory.arena_idle();
+  if (args.measure) CK(cudaEventRecord(ev[1], cudaStreamPerThread));
   for (int c = 0; c < NC; c++) K.F->counts(c, K.g.b.key[c], K.pub + layer_forest.first[c], K.padded[c].data());
+  if (args.measure) CK(cudaEventRecord(ev[2], cudaStreamPerThread));
   K.F->planes();
   // The multiplicities' bits, ordered by (call, table row, bit position), are the matrix b.
   CK(cudaMemcpyAsync(K.M[K.b.first].v, K.F->bits(0), nb, cudaMemcpyDeviceToDevice));
   fork_memory.arena_idle();
+  if (args.measure) {
+    CK(cudaEventRecord(ev[3], cudaStreamPerThread));
+    CK(cudaEventSynchronize(ev[3]));
+    float ms[3] = {};
+    for (int i = 0; i < 3; i++) CK(cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]));
+    (void)closed_front.say_closed("measure: group %d: forward pass %.3f s, lookup counts %.3f s, their bit planes %.3f s\n", g,
+                                  ms[0] / 1e3, ms[1] / 1e3, ms[2] / 1e3);
+  }
 }
 
 // Starts the request of slot s (its place in the batch) in the current state buffer. s.tokens: NT

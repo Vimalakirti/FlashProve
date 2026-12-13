@@ -11,7 +11,7 @@
 # Under a line lP chunk j > 0 attends to the chunks before it, so that rule gives tokens that are not
 # the model's: there set CHUNKS to a folder with 0.req .. N-1.req, which tests/session_requests.py
 # writes from the integer model's first choices.
-#   BUILD=... [CHUNKS=...] tests/session_test.sh <work folder> [N] [GAP]
+#   BUILD=... [CHUNKS=...] [PROVE_ARGS="-memory ..."] tests/session_test.sh <work folder> [N] [GAP]
 set -u
 W=${1:?usage: session_test.sh <work folder> [N] [GAP seconds]}
 N=${2:-4}
@@ -38,7 +38,7 @@ open(sys.argv[2], 'wb').write(bytes(b))
 PY
 done
 env HOME="$PWD/home" TMPDIR="$PWD/tmp" "$B/cp_prove" -isk "$PWD/isk" -in "$PWD/session/in" -out "$PWD/session/out" \
-  -session -batch "$N" -measure > session/prove.log 2>&1 &
+  -session -batch "$N" -measure ${PROVE_ARGS:-} > session/prove.log 2>&1 &
 pid=$!
 # wait for the end of set-up: the program's line that says that it is ready
 until grep -q "^measure: ready" session/prove.log || ! kill -0 $pid 2>/dev/null; do sleep 0.2; done

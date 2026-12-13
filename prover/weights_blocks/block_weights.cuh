@@ -414,7 +414,29 @@ inline void BlockWeights::bind(ForwardPass &forward) const {
   };
 }
 
-inline size_t BlockWeights::row_pass_scratch() const {
+// dlo[j ostr] += lo[j], dhi[j ostr] += hi[j], j < n: a piece's sums into the table (row_pass()).
+// The loop form is public: a grid-stride loop (prover/weights_blocks/row_pass_blocks.cuh).
+static __global__ void k_add_spread(const Ext *lo, const Ext *hi, size_t n, int ostr, Ext *dlo, Ext *dhi) {
+  for (size_t j = blockIdx.x * (size_t)blockDim.x + threadIdx.x; j < n; j += (size_t)gridDim.x * blockDim.x) {
+    dlo[j * ostr] = k3_add(dlo[j * ostr], lo[j]);
+    dhi[j * ostr] = k3_add(dhi[j * ostr], hi[j]);
+  }
+}
+// The extra scratch of row_pass() for a tensor whose rows are not a power of two (its pieces'
+// sums: see row_pass()), after row_pass_base_scratch() bytes.
+inline size_t BlockWeights::row_pass_piece_scratch() const {
+  size_t most = 0;
+  for (int kind = 0; kind < 12; kind++)
+    for (int l = 0; l < std::min(shape.layers, 2); l++)
+      if (kind_in_layer(shape, kind, l)) {
+        const int st = stream_of_kind(kind);
+        const size_t rows = shape.rows(st, l);
+        if (rows & (rows - 1)) most = std::max(most, kq4::up256((size_t)2 * (st >= 10 ? shape.NE : 1) * shape.inputs(st, l) * sizeof(Ext)));
+      }
+  return most;
+}
+inline size_t BlockWeights::row_pass_scratch() const { return row_pass_base_scratch() + row_pass_piece_scratch(); }
+inline size_t BlockWeights::row_pass_base_scratch() const {
   size_t most = 0; // maximum over each kind in layer 0 (no experts) and layer 1 (experts, if any)
   for (int kind = 0; kind < 12; kind++)
     for (int l = 0; l < std::min(shape.layers, 2); l++)
@@ -426,25 +448,58 @@ inline size_t BlockWeights::row_pass_scratch() const {
   return most;
 }
 inline void BlockWeights::row_pass(int kind, int group, int cut, const T *phi, T *table, void *scratch,
-                                   cudaStream_t stream, int only_layer, const unsigned char *on) const {
+                                   cudaStream_t stream, int only_layer, const unsigned char *on, int slots) const {
   const int st = stream_of_kind(kind), experts = st >= 10 ? shape.NE : 1;
-  size_t all = 0, before = 0; // input columns of this kind in the group, counted once per expert
+  // stored: the experts per layer in `table`; with slots, expert e of `on` goes to its rank.
+  const int stored = experts > 1 && slots ? slots : experts;
+  if (stored != experts && !on) {
+    printf("internal error in the row pass over blocks: a table over slots needs the set of experts\n");
+    exit(4);
+  }
+  size_t all = 0, before = 0; // input columns of this kind in the group, counted once per stored expert
   for (int l = group * shape.Lam; l < (group + 1) * shape.Lam; l++)
-    if (kind_in_layer(shape, kind, l)) all += (size_t)experts * shape.inputs(st, l);
+    if (kind_in_layer(shape, kind, l)) all += (size_t)stored * shape.inputs(st, l);
   int lm = 0; // the routed tensors' MoE layer in the group, for `on`
+  Ext *const piece_lo = (Ext *)((char *)scratch + row_pass_base_scratch());
   for (int l = group * shape.Lam; l < (group + 1) * shape.Lam; l++) {
     if (!kind_in_layer(shape, kind, l)) continue;
     const Blocks &b = *blocks(st, l);
-    const int per_row = b.inputs / 256, run = (int)b.rows >> cut;
+    const int per_row = b.inputs / 256;
+    // The cut takes the output's bits z - cut .. z - 1, 2^z the largest power of two that divides
+    // the rows (class 'H', prover/head/claims_lib.cuh, CGrp): run r is, for each of the rows >> z
+    // values of the bits from z up (a piece), the 2^(z - cut) consecutive rows whose bits z - cut ..
+    // z - 1 are r. phi has the rows >> cut values of the other bits, the piece's number highest. With
+    // rows a power of two there is one piece: the 2^cut runs are equal and consecutive.
+    int z = 0;
+    while (!(((size_t)b.rows >> z) & 1)) z++;
+    const int pieces = (int)((size_t)b.rows >> z), run = 1 << (z - cut);
+    if (cut > z) {
+      printf("internal error in the row pass over blocks: a cut of %d bits, but %zu rows\n", cut, (size_t)b.rows);
+      exit(4);
+    }
+    // One rowpass1_q4k() call: the first piece writes the table, a later one adds its sums.
+    auto sums = [&](int p, int r, int S0, int nS, size_t at) {
+      const void *F = b.bytes + ((size_t)p * ((size_t)1 << z) + (size_t)r * run) * per_row * block_bytes(b.type);
+      Ext *lo = table + (at << cut) + r, *hi = table + ((all + at) << cut) + r;
+      if (!p) {
+        rowpass1_q4k(F, run, per_row, S0, nS, phi, lo, hi, scratch, stream, b.type, (int)b.rows, 1 << cut, b.gain, b.scale);
+        return;
+      }
+      const size_t n = (size_t)256 * nS;
+      rowpass1_q4k(F, run, per_row, S0, nS, phi + (size_t)p * run, piece_lo, piece_lo + n, scratch, stream, b.type,
+                   (int)b.rows, 1, b.gain, b.scale);
+      k_add_spread<<<(unsigned)std::min<size_t>((n + 255) / 256, 4096), 256, 0, stream>>>(piece_lo, piece_lo + n, n, 1 << cut, lo, hi);
+      CK(cudaGetLastError());
+    };
+    for (int p = 0; p < pieces; p++)
     for (int r = 0; r < (1 << cut) && (only_layer < 0 || only_layer == l); r++) {
       if (!on || experts == 1) {
-        rowpass1_q4k(b.bytes + (size_t)r * run * per_row * block_bytes(b.type), run, per_row, 0, experts * per_row, phi,
-                     table + (before << cut) + r, table + ((all + before) << cut) + r, scratch, stream, b.type,
-                     (int)b.rows, 1 << cut, b.gain, b.scale);
+        sums(p, r, 0, experts * per_row, before);
         continue;
       }
       // exr 2: one call per run of consecutive experts in the request's set, so that an expert
-      // outside it is never read.
+      // outside it is never read. A run's experts have consecutive ranks too.
+      int rank = 0;
       for (int e = 0; e < experts;) {
         if (!on[(size_t)lm * experts + e]) {
           e++;
@@ -452,14 +507,16 @@ inline void BlockWeights::row_pass(int kind, int group, int cut, const T *phi, T
         }
         int e1 = e;
         while (e1 < experts && on[(size_t)lm * experts + e1]) e1++;
-        const size_t at = before + (size_t)e * b.inputs;
-        rowpass1_q4k(b.bytes + (size_t)r * run * per_row * block_bytes(b.type), run, per_row, e * per_row,
-                     (e1 - e) * per_row, phi, table + (at << cut) + r, table + ((all + at) << cut) + r, scratch, stream,
-                     b.type, (int)b.rows, 1 << cut, b.gain, b.scale);
+        if (stored != experts && rank + (e1 - e) > stored) {
+          printf("internal error in the row pass over blocks: more experts in the set than the table's %d slots\n", stored);
+          exit(4);
+        }
+        sums(p, r, e * per_row, (e1 - e) * per_row, before + (size_t)(stored != experts ? rank : e) * b.inputs);
+        rank += e1 - e;
         e = e1;
       }
     }
-    before += (size_t)experts * b.inputs;
+    before += (size_t)stored * b.inputs;
     if (experts > 1) lm++;
   }
 }

@@ -69,7 +69,7 @@ struct Arguments {
   // must change no proof byte. memory_word() checks ranges; parse() rejects some combinations.
   // one_room_for_experts: the GPU holds the routed experts of one layer group at a time, not two.
   bool one_room_for_experts = false;
-  // The routed experts are loaded one layer at a time into 'experts_rooms' GPU buffers (1 to 4),
+  // The routed experts are loaded one layer at a time into 'experts_rooms' GPU buffers (1 to 64),
   // each for one layer's routed experts, however many layers a layer group has. A group with more
   // such layers than buffers loads them again in every request's turn (its work on a layer group).
   bool experts_by_layer = false;
@@ -80,6 +80,13 @@ struct Arguments {
   // With experts_by_layer: a layer group's other weights have one GPU buffer instead of two,
   // and the embedding and the head are loaded into the experts' buffers when they are used.
   bool rest_by_turns = false;
+  // With experts_by_layer (or tensor-rooms): a routed experts' buffer gets, during a request's
+  // turn, only the experts that its tokens use (forward pass) or that its set S names (row passes,
+  // `exr 2`); WeightStream::sparse_experts. The copies to the GPU then follow the used experts,
+  // and GPU memory is mapped only under them (GrowingRoom's sparse backing). With experts-rooms
+  // equal to the number of layers with experts, no buffer changes tenant: a chunk copies only the
+  // experts that no earlier chunk of the batch used, and the GPU holds their union.
+  bool sparse_experts = false;
   // A sub-proof (`fork` in identifiers) covers one part of the forward pass. How many of the lowest
   // levels of its lookups' product trees (prover/hiding/forest.cuh) are recomputed from the lookup
   // keys, not stored, 2 to 5: more levels take less memory, more time. tail_rebuilt: the two range
@@ -235,13 +242,14 @@ struct Arguments {
       bool *const flag = name == "one-room-for-experts"   ? &one_room_for_experts
                          : name == "experts-by-layer"     ? &experts_by_layer
                          : name == "rest-by-turns"        ? &rest_by_turns
+                         : name == "sparse-experts"       ? &sparse_experts
                          : name == "late-on-keys"         ? &late_on_keys
                                                           : nullptr;
       if (flag) *flag = true;
       return flag != nullptr;
     }
     const char *const value = word.c_str() + equals + 1;
-    if (name == "experts-rooms") return (experts_rooms = (int)whole(value)) >= 1 && experts_rooms <= 4;
+    if (name == "experts-rooms") return (experts_rooms = (int)whole(value)) >= 1 && experts_rooms <= 64;
     if (name == "tensor-rooms") return !(tensor_rooms = (int)whole(value)) || (tensor_rooms >= 3 && tensor_rooms <= 16);
     int *const levels = name == "layer-rebuilt"       ? &layer_rebuilt
                         : name == "attention-rebuilt" ? &attention_rebuilt
@@ -371,6 +379,9 @@ struct Arguments {
       return fault("-memory: experts-by-layer cannot be combined with one-room-for-experts");
     if (experts_rooms > 1 && !experts_by_layer) return fault("-memory: experts-rooms needs experts-by-layer");
     if (rest_by_turns && !experts_by_layer) return fault("-memory: rest-by-turns needs experts-by-layer");
+    if (sparse_experts && !experts_by_layer) return fault("-memory: sparse-experts needs experts-by-layer or tensor-rooms");
+    if (sparse_experts && rest_by_turns) return fault("-memory: sparse-experts cannot be combined with rest-by-turns");
+    if (sparse_experts && overlap) return fault("-memory: sparse-experts cannot be combined with -overlap: an opening that rides a batch pass reads every expert");
     // In a pass whose weights an opening also uses, each routed tensor must keep its buffer until
     // the last turn on its layer group, and the embedding and the head must stay on the GPU. The
     // opening decodes weights into the start of the sub-proofs' scratch memory between turns. Only

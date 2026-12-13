@@ -191,6 +191,7 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
   Session out;
   Writer sfile;
   write_head(sfile, TAG_SESSION);
+  sfile.put_bytes(shared_bytes.bytes().data(), shared_bytes.bytes().size());  // once for all chunks
   struct KvShared {
     std::unique_ptr<Binder> b;
     std::unique_ptr<ProverRounds> chn;
@@ -232,7 +233,7 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     binding.write_path(place, k);
     Writer kv_places;
     for (unsigned t = t0; t <= k; t++) kv_binding[t]->write_path(kv_places, k);
-    for (const std::vector<u8> &part : {r.head_and_name.bytes(), r.first.bytes(), place.bytes(), shared_bytes.bytes(), kv_places.bytes(), r.second.bytes()})
+    for (const std::vector<u8> &part : {r.head_and_name.bytes(), r.first.bytes(), place.bytes(), kv_places.bytes(), r.second.bytes()})
       file.put_bytes(part.data(), part.size());
     out.files.push_back(file.bytes());
   }

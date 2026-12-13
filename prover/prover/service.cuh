@@ -155,6 +155,7 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
     s.state = SlotState::Live;
     snprintf(s.id, sizeof s.id, "%d", j);
     const double arrived = epoch();
+    size_t whole0 = weight_stream.bytes_whole, topped0 = weight_stream.bytes_topped_up;
     // Under a line lP the chunk's KV table comes first: its first chain names it (session_kv.cuh).
     if (session_frame) {
       if (kv_tables.size() >= AGv.size()) {
@@ -168,8 +169,12 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
     weight_stream.no_walk_follows = false;
     weight_stream.rooms_will_be_lent = false;
     if (int rc = prove_wave(*this, Wave{&batch, j, 1})) return rc;
-    if (args.measure)
+    if (args.measure) {
       (void)closed_front.say_closed("measure: session chunk %d waited %.3f proved %.3f s\n", j, arrived - asked, epoch() - arrived);
+      if (args.stream_weights)
+        (void)closed_front.say_closed("measure: session chunk %d weights copied: %.3f GB of whole buffers, %.3f GB of experts by top-up\n", j,
+                                      (weight_stream.bytes_whole - whole0) / 1e9, (weight_stream.bytes_topped_up - topped0) / 1e9);
+    }
   }
   for (int first = 0; !args.session && first < batch.B; first += args.in_step) {
     stop_if_asked();
@@ -538,7 +543,8 @@ inline int Prover::end_the_batch(bool in_a_pass) {
     else
       // After stage_the_proofs()'s parts: binding tree place and path | shared | second chain.
       staged = spool.stage_answer(s.id, {{"proof", s.part.path.data(), s.part.path.size()},
-                                         {"proof", at_hand->order->shared().data(), at_hand->order->shared().size()},
+                                         // A session's chunk leaves it out: the session's file holds it once.
+                                         {"proof", at_hand->order->shared().data(), session_frame ? 0 : at_hand->order->shared().size()},
                                          {"proof", s.part.kv_path.data(), s.part.kv_path.size()}, // a session's chunk only; else empty
                                          {"proof", s.part.second.data(), s.part.second.size()}});
     if (!staged) {
@@ -550,7 +556,7 @@ inline int Prover::end_the_batch(bool in_a_pass) {
   for (int j = 0; j < b.B; j++) // the batch's longest proof: lengths vary with the drawn positions
     if (const Slot &s = b.slot[j]; s.state != SlotState::Empty && s.part.first)
       times.member_bytes = std::max<size_t>(times.member_bytes, cp::PROOF_HEAD_BYTES + s.part.first->size() + s.part.path.size() +
-                                                                    at_hand->order->shared().size() + s.part.second.size());
+                                                                    (session_frame ? 0 : at_hand->order->shared().size()) + s.part.second.size());
   if (of_both != End::None) { // for the batches that are still in progress
     for (Opening *other : riders)
       if (other != at_hand && other->ending.shared == End::None) other->ending.shared = of_both;
@@ -560,8 +566,11 @@ inline int Prover::end_the_batch(bool in_a_pass) {
   // Ends the batch in its keeper unit, which zeroes its copies of the leaf table's mask seed
   // (batch_end()), and clears the slots (see clear_slot()). The spool keeps the ids and the
   // outcomes for the release.
+  // A session's file holds the weight table's shared chain, which batch_end() frees with the order.
+  std::vector<blk::u8> session_out;
+  if (session_frame && !session_file.empty() && times.cause == End::None) session_out = session_file_bytes(at_hand->order->shared());
   if (int rc = batch_end()) return rc;
-  if (session_frame && !session_file.empty() && times.cause == End::None && !spool.write_session_file(session_file)) {
+  if (!session_out.empty() && !spool.write_session_file(session_out)) {
     printf("the spool: %s\n", spool.why);
     stop(End::WriteFailed);
   }

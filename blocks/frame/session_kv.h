@@ -25,9 +25,11 @@
    each.
 
    Files. A chunk's file: header (TAG_CHUNK, version, leaf table) | its KV table's root and record |
-   first chain | place in the weight table's binding tree | the weight table's shared chain | for each
-   KV table t that it reads (kv_first_read() .. k) its place in that table's binding tree | second chain. The session's file: header
-   (TAG_SESSION, version) | for each KV table, in order, its shared chain.
+   first chain | place in the weight table's binding tree | for each KV table t that it reads
+   (kv_first_read() .. k) its place in that table's binding tree | second chain. The session's file:
+   header (TAG_SESSION, version) | the weight table's shared chain | for each KV table, in order, its
+   shared chain. The weight table's shared chain is the same for every chunk (all chunks stand in
+   one binding tree), so it is stored and checked once, in the session's file.
 
    The verifier (`check_session`) needs all chunks' files of the session and the session's file.
    What a chunk's claims on a KV table mean is the caller's: the links callback receives the
@@ -355,15 +357,13 @@ struct ChunkInput {
     std::unique_ptr<Reader> file;
     IndexKey key;
     IndexName name;
-    std::unique_ptr<Binder> first_b, shared_b;
-    std::unique_ptr<VerifierRounds> first_ch, shared_ch;
-    std::unique_ptr<VerifierContext> first_V, shared_V;
+    std::unique_ptr<Binder> first_b;
+    std::unique_ptr<VerifierRounds> first_ch;
+    std::unique_ptr<VerifierContext> first_V;
     ChunkPublic x;
-    LinPublic shared_x;
     LinFirst w_first;
     std::vector<LinFirst> kv_first;
-    Sealed seal, shared_seal;
-    LinShared w_shared;
+    Sealed seal;
     LinBindingRoot w_root;
     std::vector<LinBindingRoot> kv_root;
   };
@@ -409,23 +409,25 @@ struct ChunkInput {
     if (!at_own_place(*q.file)) return no((int)k, nullptr, "the chunk's place in the weight table's binding tree is not its number");
     if (!lin_binding_root(*q.file, q.first_ch->get(q.x.r.binding), q.first_ch->configuration(), q.seal.digest(), q.w_root)) return no((int)k, nullptr, "the chunk's place in its batch");
     if (k && !(q.w_root.digest() == ch[0].w_root.digest())) return no((int)k, nullptr, "the chunks lead to different binding trees of the weight table");
-    q.shared_b.reset(new Binder(LABEL_PROOF_SHARED_CHAIN, c.weight_shared()));
-    q.shared_x = bind_session_weight_shared(*q.shared_b, c, weights, q.w_root);
-    q.shared_ch.reset(new VerifierRounds(*q.shared_b, *q.file, session));
-    q.shared_V.reset(new VerifierContext(q.shared_x.codes, *q.shared_ch));
-    if (!lin_shared_verify(*q.shared_V, q.shared_x, TableTest::LATER, tested, q.w_shared)) return no((int)k, q.shared_ch.get(), "the weight table's shared chain");
-    if (!lin_shared_tests_verify(*q.shared_V, q.shared_x, q.w_shared)) return no((int)k, q.shared_ch.get(), "the weight table's shared chain: a proximity test");
-    if (!q.shared_ch->seal(R_SEAL, q.shared_seal) || !q.shared_ch->finish_inside_a_file()) return no((int)k, q.shared_ch.get(), "the weight table's shared chain: its end");
-    q.shared_V->st.require_all_tested();
     q.kv_root.resize(k + 1);  // index t; filled for the tables that the chunk reads
     for (size_t t = t0; t <= k; t++) {
       if (!at_own_place(*q.file)) return no((int)k, nullptr, "the chunk's place in the binding tree of a table of keys and values is not its number");
       if (!lin_binding_root(*q.file, kv_binding_shape(c), q.first_ch->configuration(), q.seal.digest(), q.kv_root[t])) return no((int)k, nullptr, "the chunk's place in the binding tree of a table of keys and values");
     }
   }
-  // The KV tables' shared chains, in the session's file.
+  // The session's file: the weight table's shared chain, once for all chunks, then the KV tables'.
   Reader sfile(session_file.data(), session_file.size());
   if ((why = read_head(sfile, TAG_SESSION))) return ProofVerdict::NO;
+  Binder w_b(LABEL_PROOF_SHARED_CHAIN, c.weight_shared());
+  const LinPublic w_x = bind_session_weight_shared(w_b, c, weights, ch[0].w_root);
+  VerifierRounds w_ch(w_b, sfile, session);
+  VerifierContext w_V(w_x.codes, w_ch);
+  LinShared w_shared;
+  Sealed w_seal;
+  if (!lin_shared_verify(w_V, w_x, TableTest::LATER, tested, w_shared)) return no(-1, &w_ch, "the weight table's shared chain");
+  if (!lin_shared_tests_verify(w_V, w_x, w_shared)) return no(-1, &w_ch, "the weight table's shared chain: a proximity test");
+  if (!w_ch.seal(R_SEAL, w_seal) || !w_ch.finish_inside_a_file()) return no(-1, &w_ch, "the weight table's shared chain: its end");
+  w_V.st.require_all_tested();
   struct Table {
     std::unique_ptr<Binder> b;
     std::unique_ptr<VerifierRounds> chn;
@@ -456,11 +458,11 @@ struct ChunkInput {
     std::vector<Sealed> kv_seals;
     for (size_t t = t0; t <= k; t++) kv_seals.push_back(tb[t].seal);
     Binder b(LABEL_CHUNK_SECOND_CHAIN, c.chunk((unsigned)k).second);
-    bind_chunk_second(b, c, q.seal, q.shared_seal, kv_seals);
+    bind_chunk_second(b, c, q.seal, w_seal, kv_seals);
     VerifierRounds second_ch(b, *q.file, session);
     VerifierContext V = lin_go_on(std::move(*q.first_V), second_ch);
     LinSecond second;
-    if (!lin_second_verify(V, q.x.r.lin, q.w_first, *q.shared_V, q.w_shared, second)) return no((int)k, &second_ch, "second chain");
+    if (!lin_second_verify(V, q.x.r.lin, q.w_first, w_V, w_shared, second)) return no((int)k, &second_ch, "second chain");
     if (!lin_second_tests_verify(V, q.x.r.lin, q.w_first, second)) return no((int)k, &second_ch, "second chain: a proximity test");
     for (size_t t = t0; t <= k; t++) {
       const size_t i = t - t0;

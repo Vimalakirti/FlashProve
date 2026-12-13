@@ -140,12 +140,13 @@ bin/cp_verify -session CONFIG_DIR PUBLIC_KEY_DIR SESSION_DIR J -id COMMITMENT_ID
 
 checks the J chunks of one session together: `SESSION_DIR` holds `<k>.req`, `<k>.y` and
 `<k>.chunk` (chunk k's proof file, as `cp_prove -session` wrote it to `<k>.proof`) for k < J, and
-the session's file `session`. The parameter file must have a line `lP`; each chunk's attention
+the session's file `session`, which holds the weight table's shared chain once for all chunks.
+The parameter file must have a line `lP`; each chunk's attention
 sub-proofs tie its keys and values to its own KV table, which the session's file tests
 (docs/chunked-sessions-design.md, 3.3.2). The stages key and leaf are as for one proof; the
 `covered:` line describes chunk 0. Not covered: the Lean verifier, the accounting of the KV chains
-(the call compares only the proof file's plan with `-bits`), and keys of earlier chunks (each
-chunk still attends to its own T positions only).
+(the call compares only the proof file's plan with `-bits`). Chunk k attends to chunks 0 .. k - 1
+through their KV tables.
 
 ## The output
 
