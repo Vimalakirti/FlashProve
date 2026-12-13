@@ -222,13 +222,48 @@ __global__ void __launch_bounds__(256) k_fold_groups(const int8_t *__restrict__ 
     *o = ext_of(element(*o) + blk::lazy::ired(s));
   }
 }
-// For HfColumns: turned[(c - c_first) K + i] = cell i of column c of one group's panel (as for
+// k_fold_groups's sums, one thread block for each panel row (group g, row i < 2 L of its panel): its
+// 256 threads stride over the row's tops ld cells, so that a warp reads adjacent bytes, and thread t
+// adds the cells of column class cl = t mod 2^lo (requires 2^lo <= 256). The threads' sums of one
+// class are added as integers in shared memory (IAcc is linear in its terms; the class has
+// tops ld / 2^lo <= 2^b <= 2^22 terms of at most 2^7, within IMAC_ROOM_BITS), then reduced once.
+// k_fold_groups gave a launch of 5 panels some 2,500 threads, each over tens of thousands of cells.
+__global__ void __launch_bounds__(256) k_fold_group_rows(const int8_t *__restrict__ planes, size_t panel, size_t Lp, size_t ld,
+                                                         int L, int tops, size_t ys, int lo, GroupRows gr, size_t base,
+                                                         const Ext *__restrict__ eg, Ext *__restrict__ acc) {
+  __shared__ blk::lazy::IAcc sh[256];
+  const int g = (int)(blockIdx.x / (unsigned)(2 * L)), i = (int)(blockIdx.x % (unsigned)(2 * L));
+  const int half = i >= L, low = half ? i - L : i;
+  const size_t wr = ld >> lo;
+  const int8_t *p = planes + (size_t)g * panel + (size_t)half * Lp * ld + (size_t)low * ld;
+  blk::lazy::IAcc s = blk::lazy::izero();
+  for (int top = 0; top < tops; top++) {
+    const int8_t *q = p + (size_t)top * L * ld;
+    const Ext *e = eg + (size_t)top * wr;
+    for (size_t c = threadIdx.x; c < ld; c += 256) blk::lazy::imac(s, blk::lazy::iprep(element(e[c >> lo])), q[c]);
+  }
+  sh[threadIdx.x] = s;
+  __syncthreads();
+  const int C = 1 << lo;
+  for (int stride = 128; stride >= C; stride >>= 1) {
+    if ((int)threadIdx.x < stride)
+#pragma unroll
+      for (int c = 0; c < 3; c++) sh[threadIdx.x].l[c] += sh[threadIdx.x + stride].l[c], sh[threadIdx.x].h[c] += sh[threadIdx.x + stride].h[c];
+    __syncthreads();
+  }
+  if ((int)threadIdx.x < C) {
+    const size_t y = (half ? gr.y_hi[g] : gr.y_lo[g]) + (size_t)low * ys;
+    Ext *o = acc + ((y - base) << lo) + threadIdx.x;
+    *o = ext_of(element(*o) + blk::lazy::ired(sh[threadIdx.x]));
+  }
+}
+// For HfColumns: turned[(c - c_first) stride + koff + i] = cell i of column c of one group's panel (as for
 // k_fold_groups: i < L the low bytes of row i, L <= i < 2 L the high bytes of row i - L), and 0 for
 // 2 L <= i < K, for c_first <= c < c_first + nc. Requires K % 64 == 0 and nc % 64 == 0. A thread
 // block turns a tile of 64 columns and 64 values of i through shared memory, so that both its reads
 // and its writes are of adjacent bytes (NVIDIA, CUDA C++ Best Practices Guide, "Shared Memory").
 __global__ void __launch_bounds__(256) k_turn_group(const int8_t *__restrict__ planes, size_t Lp, size_t ld, int L, int K,
-                                                    size_t c_first, size_t nc, int8_t *__restrict__ turned) {
+                                                    size_t c_first, size_t nc, int8_t *__restrict__ turned, int stride, int koff) {
   __shared__ int8_t t[64][64 + 4];
   const size_t cb = (size_t)blockIdx.x * 64;
   const int i0 = blockIdx.y * 64;
@@ -246,7 +281,7 @@ __global__ void __launch_bounds__(256) k_turn_group(const int8_t *__restrict__ p
   __syncthreads();
   for (int e = threadIdx.x; e < 64 * 64; e += blockDim.x) {
     const int c = e / 64, i = e % 64;
-    turned[(cb + c) * K + i0 + i] = t[i][c];
+    turned[(cb + c) * stride + koff + i0 + i] = t[i][c];
   }
 }
 // omega[row] = sum over cl of el[cl] acc[row 2^lo + cl].
@@ -267,6 +302,26 @@ __global__ void k_hi_digits(const u64 *__restrict__ hv, int nb, int t, Rows rows
     int8_t d[hcp::LIMBS] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (i < n) hcp::limbs(hi_at(hv, nb, a, rows.of(i)), d);
     for (int b = 0; b < hcp::LIMBS; b++) D[((size_t)a * hcp::LIMBS + b) * K + i] = d[b];
+  }
+}
+// k_hi_digits for n <= K rows of `rows` into columns i0 .. i0 + K - 1 of a digit matrix of `stride`
+// columns: D[(8 a + d) stride + i0 + i] (0 for n <= i < K). HfColumns::blocks() stacks groups so.
+__global__ void k_hi_digits_at(const u64 *__restrict__ hv, int nb, int t, Rows rows, int n, int K, int stride, int i0,
+                               int8_t *__restrict__ D) {
+  for (size_t x = blockIdx.x * (size_t)blockDim.x + threadIdx.x; x < (size_t)t * K; x += (size_t)gridDim.x * blockDim.x) {
+    const int i = (int)(x % K), a = (int)(x / K);
+    int8_t d[hcp::LIMBS] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (i < n) hcp::limbs(hi_at(hv, nb, a, rows.of(i)), d);
+    for (int b = 0; b < hcp::LIMBS; b++) D[((size_t)a * hcp::LIMBS + b) * stride + i0 + i] = d[b];
+  }
+}
+__global__ void k_value_digits_at(const u64 *__restrict__ values, size_t m0, int t, Rows rows, int n, int K, int stride, int i0,
+                                  int8_t *__restrict__ D) {
+  for (size_t x = blockIdx.x * (size_t)blockDim.x + threadIdx.x; x < (size_t)t * K; x += (size_t)gridDim.x * blockDim.x) {
+    const int i = (int)(x % K), a = (int)(x / K);
+    int8_t d[hcp::LIMBS] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (i < n) hcp::limbs(values[(size_t)a * m0 + rows.of(i)], d);
+    for (int b = 0; b < hcp::LIMBS; b++) D[((size_t)a * hcp::LIMBS + b) * stride + i0 + i] = d[b];
   }
 }
 // The same for coefficients given one by one: D[(8 a + d) K + i] = digit d of
@@ -601,9 +656,14 @@ struct HfFold : HfPass {
                                  planes + g * G.panel_bytes() + G.Lp * G.ld, G.ld, st);
           gr.y_lo[g] = r.y_lo, gr.y_hi[g] = r.y_hi;
         }
-        const size_t threads = batch.size() * ((size_t)(2 * G.L) << lo);
-        hfp::k_fold_groups<<<hfp::grid(threads), 256, 0, st>>>(planes, G.panel_bytes(), G.Lp, G.ld, G.L, G.tops, (size_t)G.ys, lo,
-                                                              gr, (int)batch.size(), x.off, eg, acc);
+        if (lo <= 8)
+          hfp::k_fold_group_rows<<<(unsigned)(batch.size() * 2 * G.L), 256, 0, st>>>(planes, G.panel_bytes(), G.Lp, G.ld, G.L, G.tops,
+                                                                                 (size_t)G.ys, lo, gr, x.off, eg, acc);
+        else {
+          const size_t threads = batch.size() * ((size_t)(2 * G.L) << lo);
+          hfp::k_fold_groups<<<hfp::grid(threads), 256, 0, st>>>(planes, G.panel_bytes(), G.Lp, G.ld, G.L, G.tops, (size_t)G.ys, lo,
+                                                                gr, (int)batch.size(), x.off, eg, acc);
+        }
         CK(cudaGetLastError());
         batch.clear();
       };
@@ -704,8 +764,11 @@ struct HfColumns : HfPass {
 
   // The widest product's columns. room_bytes(): as HfFold's, the bytes that take_rooms() allocates.
   static size_t sum_columns() { return WINDOW; }
+  // The columns' decode and transpose rooms: four times PLANES, so that a routed tensor's groups,
+  // which share W's columns, go to the products CPLANES / panel at a time (blocks()).
+  static constexpr size_t CPLANES = 4 * PLANES;
   static size_t room_bytes(int t) {
-    return 2 * hcp::up512(PLANES) + hcp::up512((size_t)t * hcp::LIMBS * TERMS) +
+    return 2 * hcp::up512(CPLANES) + hcp::up512((size_t)t * hcp::LIMBS * TERMS) +
            hcp::up512(sum_columns() * t * hcp::LIMBS * 4) + hcp::up512(blas::BLAS_WORKSPACE);
   }
   // hv: GPU, [t][nb], canonical, read until the last unit's work has run. g: GPU, [t][k], canonical
@@ -731,8 +794,8 @@ struct HfColumns : HfPass {
   }
   void take_rooms() override {
     if (!g || planes) hcp::internal_error("take_rooms() comes after lay(), and not twice without give_rooms()");
-    CK(cudaMalloc(&planes, PLANES));
-    CK(cudaMalloc(&turned, PLANES));
+    CK(cudaMalloc(&planes, CPLANES));
+    CK(cudaMalloc(&turned, CPLANES));
     CK(cudaMalloc(&digits, (size_t)width * TERMS));
     CK(cudaMalloc(&sums, sum_columns() * width * 4));
     CK(cudaMalloc(&work, blas::BLAS_WORKSPACE));
@@ -753,6 +816,15 @@ struct HfColumns : HfPass {
   void product(const int8_t *bytes, size_t ld, int K, size_t c0, size_t nc, cudaStream_t st) {
     hcp::gemm(st, work, width, (int)nc, K, digits, K, bytes, ld, sums, width, false);
     hfp::k_join_g<<<hfp::grid(nc * t), 256, 0, st>>>(sums, nc, t, g, k, c0);
+    CK(cudaGetLastError());
+  }
+  // lay_digits() for one group's n <= K rows, into columns i0 .. i0 + K - 1 of a digit matrix of
+  // `stride` columns.
+  void lay_digits_at(const hfp::Rows &rows, int n, int K, int stride, int i0, cudaStream_t st) {
+    if (values)
+      hfp::k_value_digits_at<<<hfp::grid((size_t)t * K), 256, 0, st>>>(values, m0, t, rows, n, K, stride, i0, digits);
+    else
+      hfp::k_hi_digits_at<<<hfp::grid((size_t)t * K), 256, 0, st>>>(hv, nb, t, rows, n, K, stride, i0, digits);
     CK(cudaGetLastError());
   }
   void lay_digits(const hfp::Rows &rows, int n, int K, cudaStream_t st) {
@@ -779,18 +851,37 @@ struct HfColumns : HfPass {
     const hcp::RoutedGroups G = hcp::routed_groups(x);
     const int GK = (2 * G.L + 63) / 64 * 64;
     const size_t columns = (size_t)G.tops * G.ld, chunk = std::min(WINDOW, columns);
-    if (G.panel_bytes() <= PLANES && GK <= TERMS && chunk % 64 == 0 && columns % chunk == 0 && chunk * GK <= PLANES) {
-      hcp::routed_groups_each(x, [&](const hcp::RoutedGroup &r) {
-        qblocks::decode_planes(qblocks::Where{(const uint8_t *)blocks + r.expert0 * G.outputs * G.per_row * qblocks::block_bytes(type),
-                                              G.per_row, G.in_window, r.sb0, 0, r.x0, (size_t)G.outputs},
-                               type, (int)G.Lp, G.nS, gains, two_e, planes, planes + G.Lp * G.ld, G.ld, st);
-        lay_digits(hfp::Rows{r.y_lo, r.y_hi, (size_t)G.ys, G.L}, 2 * G.L, GK, st);
-        for (size_t c0 = 0; c0 < columns; c0 += chunk) {
-          hfp::k_turn_group<<<dim3((unsigned)(chunk / 64), (unsigned)(GK / 64)), 256, 0, st>>>(planes, G.Lp, G.ld, G.L, GK, c0, chunk, turned);
-          CK(cudaGetLastError());
-          product(turned, GK, GK, c0, chunk, st);
+    if (G.panel_bytes() <= CPLANES && GK <= TERMS && chunk % 64 == 0 && columns % chunk == 0 && chunk * GK <= CPLANES) {
+      // Every group of the tensor covers the same `columns` columns of W in rows of its own, so S
+      // groups go to one product of K = S GK rows: S times fewer sums written and joined into g
+      // than a product per group (whose K = GK = 64 left the joins the most of the walk's time).
+      const int most = (int)std::min({CPLANES / G.panel_bytes(), (size_t)TERMS / GK, CPLANES / (chunk * GK)});
+      std::vector<hcp::RoutedGroup> batch;
+      auto flush = [&] {
+        const int S = (int)batch.size(), K = S * GK;
+        for (int q = 0; q < S; q++) {
+          const hcp::RoutedGroup &r = batch[q];
+          int8_t *pl = planes + (size_t)q * G.panel_bytes();
+          qblocks::decode_planes(qblocks::Where{(const uint8_t *)blocks + r.expert0 * G.outputs * G.per_row * qblocks::block_bytes(type),
+                                                G.per_row, G.in_window, r.sb0, 0, r.x0, (size_t)G.outputs},
+                                 type, (int)G.Lp, G.nS, gains, two_e, pl, pl + G.Lp * G.ld, G.ld, st);
+          lay_digits_at(hfp::Rows{r.y_lo, r.y_hi, (size_t)G.ys, G.L}, 2 * G.L, GK, K, q * GK, st);
         }
+        for (size_t c0 = 0; c0 < columns; c0 += chunk) {
+          for (int q = 0; q < S; q++) {
+            hfp::k_turn_group<<<dim3((unsigned)(chunk / 64), (unsigned)(GK / 64)), 256, 0, st>>>(planes + (size_t)q * G.panel_bytes(), G.Lp, G.ld, G.L,
+                                                                                               GK, c0, chunk, turned, K, q * GK);
+            CK(cudaGetLastError());
+          }
+          product(turned, K, K, c0, chunk, st);
+        }
+        batch.clear();
+      };
+      hcp::routed_groups_each(x, [&](const hcp::RoutedGroup &r) {
+        batch.push_back(r);
+        if ((int)batch.size() == most) flush();
       });
+      if (!batch.empty()) flush();
       return;
     }
     hcp::routed_calls(x, [&](const hcp::RoutedCall &c) {
@@ -815,8 +906,8 @@ struct HfColumns : HfPass {
   void finish(cudaStream_t) override {}
   void wipe(cudaStream_t st) override {
     if (!planes) return;
-    CK(cudaMemsetAsync(planes, 0, PLANES, st));
-    CK(cudaMemsetAsync(turned, 0, PLANES, st));
+    CK(cudaMemsetAsync(planes, 0, CPLANES, st));
+    CK(cudaMemsetAsync(turned, 0, CPLANES, st));
     CK(cudaMemsetAsync(sums, 0, sum_columns() * width * 4, st));
     CK(cudaMemsetAsync(work, 0, blas::BLAS_WORKSPACE, st));
   }
