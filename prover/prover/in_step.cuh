@@ -168,6 +168,10 @@ inline void Prover::seat_begins(Slot &s, int place) {
   SERVING_OR(, stage_clock.on = args.measure); // likewise
   take_the_seat(s, place);
   stage_clock.at(StageClock::Start);
+  if (session_frame && opening_of_the_batch && opening_of_the_batch->engine) {
+    const blk::EngineGpu::Mark m = opening_of_the_batch->engine->mark();
+    s.part.park_from[0] = m.tables, s.part.park_from[1] = m.trees, s.part.parked = false;
+  }
   begin_request(s);
   stage_clock.at(StageClock::Turns);
   raise_what_a_test_asks(s, "begin", -1);
@@ -214,9 +218,10 @@ inline void Prover::seat_ends(Slot &s, int place) {
   finish_request(s);
   stage_clock.at(StageClock::Turns);
   leave_the_seat(s);
-  if (session_frame)
+  if (session_frame) {
     opening_of_the_batch->order->put_at(s.part, (blk::u64)s.part.chunk); // chunk k at place k (session_kv.cuh)
-  else
+    session_park(s.part);
+  } else
     opening_of_the_batch->order->put(s.part);
 }
 

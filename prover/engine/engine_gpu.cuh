@@ -249,7 +249,7 @@ public:
   }
   void drop(TableId id) override {
     mine();
-    main(id);
+    BLK_REQUIRE(id < tables_.size() && tables_[id], "engine: no such table"); // a parked table may be dropped
     for (const auto &c : commits_)
       if (c)
         for (const OraclePart &p : c->parts) BLK_REQUIRE(p.main != id, "drop: a tree that is not closed reads this table");
@@ -488,7 +488,7 @@ public:
     mine();
     std::vector<CommitId> all;
     for (size_t c = 0; c < commits_.size(); c++)
-      if (commits_[c] && !commits_[c]->off && !commits_[c]->of) all.push_back((CommitId)c); // a borrowed tree is the lender's to unload
+      if (commits_[c] && !commits_[c]->off && !commits_[c]->parked && !commits_[c]->of) all.push_back((CommitId)c); // a borrowed tree is the lender's to unload
     return all;
   }
   // Frees all GPU memory that the engine holds for this tree: random tails and kept salts are
@@ -555,7 +555,7 @@ public:
     for (size_t b = 0; b < m.bands.size(); b++) m.bands[b].cells = bands_on_card[b];
     if (!m.set_here.empty()) write_entries(m, std::vector<std::pair<u64, E>>(m.set_here.begin(), m.set_here.end()));
     for (const auto &c : commits_)
-      if (c && !c->off && !c->of) lay(*c);
+      if (c && !c->off && !c->parked && !c->of) lay(*c); // unpark() lays a parked tree again
   }
   // ---- oracles, continued ----
   void open(CommitId id, const PositionList &list, Opening &o) override {
@@ -672,6 +672,101 @@ public:
     return nonce;
   }
 
+  // ---- a session's chunks (prover/prover/session_kv.cuh) ----
+  // The tables and trees numbered so far: those of a chunk lie between two marks.
+  struct Mark {
+    size_t tables = 0, trees = 0;
+  };
+  Mark mark() const {
+    mine();
+    return Mark{tables_.size(), commits_.size()};
+  }
+  // Moves to host memory what the engine holds in GPU memory for the tables and trees numbered
+  // from `from` up to `to`: its own tables' cells, and the trees' tails, salts, mask rows and
+  // digests. Adopted, borrowed and lent tables, and borrowed, lent or left trees, stay; so do those
+  // that an unfinished fold reads. Until unpark(), a call that reads a parked table or tree ends the
+  // process. Waits for the GPU. Returns the bytes moved.
+  size_t park(Mark from, Mark to) {
+    mine();
+    settle();
+    auto folded_table = [&](size_t t) {
+      for (size_t f = 0; f < folds_.size(); f++)
+        if (folds_[f])
+          for (TableId x : fold_reads_[f].tables)
+            if (x == (TableId)t) return true;
+      return false;
+    };
+    auto folded_tree = [&](size_t c) {
+      for (size_t f = 0; f < folds_.size(); f++)
+        if (folds_[f])
+          for (CommitId x : fold_reads_[f].trees)
+            if (x == (CommitId)c) return true;
+      return false;
+    };
+    auto down = [](Card<u64> &card, std::vector<u64> &host) {
+      host.resize(card.size());
+      card.to_host(host.data());
+      card.release();
+    };
+    size_t moved_bytes = 0;
+    for (size_t c = from.trees; c < to.trees && c < commits_.size(); c++) {
+      Committed *x = commits_[c].get();
+      if (!x || x->parked || x->off || x->of || x->lent || folded_tree(c)) continue;
+      moved_bytes += x->bytes;
+      x->tail_off.resize(x->tail.size());
+      for (size_t i = 0; i < x->tail.size(); i++) down(x->tail[i], x->tail_off[i]);
+      down(x->salt, x->salt_off);
+      x->mask_words.clear(), x->rows.clear(), x->mask_rows.clear(); // lay() copies the mask rows back
+      x->tree.park();
+      tree_bytes_ -= x->bytes, x->bytes = 0;
+      x->parked = true;
+    }
+    for (size_t t = from.tables; t < to.tables && t < tables_.size(); t++) {
+      Main *m = tables_[t].get();
+      if (!m || m->parked || m->lender || m->lent || !m->own.size() || folded_table(t)) continue;
+      moved_bytes += 8 * m->own.size();
+      m->own_was = m->own.get();
+      down(m->own, m->own_off);
+      m->parked = true;
+    }
+    return moved_bytes;
+  }
+  // Brings back what park() moved, for the same marks: tables first, then the trees, whose rows
+  // are laid at the tables' new addresses.
+  void unpark(Mark from, Mark to) {
+    mine();
+    for (size_t t = from.tables; t < to.tables && t < tables_.size(); t++) {
+      Main *m = tables_[t].get();
+      if (!m || !m->parked) continue;
+      const size_t n = m->own_off.size();
+      m->own.from_host(m->own_off.data(), n);
+      const char *was = (const char *)m->own_was, *now = (const char *)m->own.get();
+      for (Band &b : m->bands)
+        if ((const char *)b.cells >= was && (const char *)b.cells < was + 8 * n) b.cells = now + ((const char *)b.cells - was);
+      wipe(m->own_off.data(), 8 * n);
+      m->own_off.clear(), m->own_off.shrink_to_fit();
+      m->parked = false;
+    }
+    auto up = [](std::vector<u64> &host, Card<u64> &card) {
+      card.from_host(host.data(), host.size());
+      wipe(host.data(), 8 * host.size());
+      host.clear(), host.shrink_to_fit();
+    };
+    for (size_t c = from.trees; c < to.trees && c < commits_.size(); c++) {
+      Committed *x = commits_[c].get();
+      if (!x || !x->parked) continue;
+      for (size_t i = 0; i < x->tail.size(); i++) up(x->tail_off[i], x->tail[i]);
+      x->tail_off.clear();
+      up(x->salt_off, x->salt);
+      x->tree.unpark();
+      x->parked = false;
+      lay(*x);
+      x->bytes = x->tree.bytes() + 8 * x->salt.size();
+      for (const Card<u64> &t : x->tail) x->bytes += 8 * t.size();
+      for (const Card<u64> &w : x->mask_words) x->bytes += 8 * w.size();
+      tree_bytes_ += x->bytes;
+    }
+  }
   // Returns the encoder's work space and the pool's unused memory to the driver. Waits for the GPU.
   void release_work_space() {
     mine();
@@ -692,8 +787,12 @@ private:
     EngineGpu *lender = nullptr; // if borrowed: the lender, and the table's number there (`theirs`)
     TableId theirs = NO_ID;
     bool lent = false;           // another engine has borrowed it
+    bool parked = false;         // from park() to unpark(): `own` is then in own_off
+    std::vector<u64> own_off;
+    const void *own_was = nullptr; // own's address before park(): bands into it are moved with it
     ~Main() {
       for (auto &e : set_here) wipe(&e.second, sizeof e.second);
+      wipe(own_off.data(), 8 * own_off.size());
     }
     CardBands on_card() const { return card_bands(bands, (u64)len * deg); }
     // Appends the table's rows in the form that CardFold takes, one CardRows for each band. They
@@ -862,6 +961,7 @@ private:
     Committed *of = nullptr;     // a borrowed tree: the lender's record, with tails, salts, digests
     EngineGpu *lender = nullptr;
     bool lent = false;           // another engine has borrowed it
+    bool parked = false; // from park() to unpark(): tails, salts and digests in host memory
     bool off = false; // from `leave_card` to `back_on_card`; tails and kept salts are then in:
     std::vector<std::vector<u64>> tail_off;
     std::vector<u64> salt_off;
@@ -1007,6 +1107,7 @@ private:
   }
   Main &main(TableId t) {
     BLK_REQUIRE(t < tables_.size() && tables_[t], "engine: no such table");
+    BLK_REQUIRE(!tables_[t]->parked, "engine: a parked table is read before unpark()");
     if (tables_[t]->lender) tables_[t]->lender->still();
     return *tables_[t];
   }
@@ -1017,6 +1118,7 @@ private:
   Committed &committed(CommitId c) {
     BLK_REQUIRE(c < commits_.size() && commits_[c], "engine: no such tree");
     BLK_REQUIRE(!commits_[c]->off, "engine: this tree has left the GPU: back_on_card() first");
+    BLK_REQUIRE(!commits_[c]->parked, "engine: a parked tree is used before unpark()");
     if (commits_[c]->of) commits_[c]->lender->still();
     return *commits_[c];
   }

@@ -287,6 +287,30 @@ inline std::vector<blk::u8> Prover::session_file_bytes(const std::vector<blk::u8
   return w.bytes();
 }
 
+// A chunk's tables and trees on the batch's engine go to host memory once its first chain has ended
+// (EngineGpu::park()): a session then holds one chunk's in GPU memory, not every chunk's until the
+// close. `again`: after its second chain, for what that chain left. The close brings them back,
+// chunk by chunk, before each second chain (session_unpark()).
+inline void Prover::session_park(RequestPart &r, bool again) {
+  if (!session_frame || !opening_of_the_batch || !opening_of_the_batch->engine) return;
+  blk::EngineGpu &e = *opening_of_the_batch->engine;
+  if (!again) {
+    const blk::EngineGpu::Mark m = e.mark();
+    r.park_to[0] = m.tables, r.park_to[1] = m.trees;
+  }
+  const double t0 = epoch();
+  const size_t bytes = e.park(blk::EngineGpu::Mark{r.park_from[0], r.park_from[1]}, blk::EngineGpu::Mark{r.park_to[0], r.park_to[1]});
+  e.release_work_space();
+  r.parked = true;
+  if (args.measure && !again)
+    (void)closed_front.say_closed("measure: session chunk %d: %.3f GB of its proof's state moved to host memory in %.3f s\n", r.chunk, bytes / 1e9, epoch() - t0);
+}
+inline void Prover::session_unpark(RequestPart &r) {
+  if (!session_frame || !r.parked || !opening_of_the_batch || !opening_of_the_batch->engine) return;
+  opening_of_the_batch->engine->unpark(blk::EngineGpu::Mark{r.park_from[0], r.park_from[1]}, blk::EngineGpu::Mark{r.park_to[0], r.park_to[1]});
+  r.parked = false;
+}
+
 // Frees the KV tables at the batch's end; zeroes their matrices.
 inline void Prover::session_kv_end() {
   for (auto &t : kv_tables) {

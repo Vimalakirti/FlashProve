@@ -460,7 +460,11 @@ inline int Prover::end_the_batch(bool in_a_pass) {
     if (int rc = fold_over()) return rc;
     lap(times.fold_finish);
     for (int j = 0; j < b.B; j++)
-      if (b.slot[j].state != SlotState::Empty) at_hand->order->second(b.slot[j].part);
+      if (b.slot[j].state != SlotState::Empty) {
+        session_unpark(b.slot[j].part); // a session's chunk: back from host memory, one at a time
+        at_hand->order->second(b.slot[j].part);
+        session_park(b.slot[j].part, true);
+      }
     CK(cudaDeviceSynchronize());
     // [own-test-engine-coins] Checks a sample of the shared and second chains' private randomness
     // before any byte of them leaves the process; finish_request() did so for the first chains.

@@ -31,6 +31,11 @@ struct RequestPart {
   std::vector<blk::LinPublic> kv_lin; // one for each KV table that the chunk reads, 0 .. chunk
   std::vector<blk::LinFirst> kv_first;
   std::vector<blk::u8> kv_path;
+  // A chunk's tables and trees on the batch's engine (EngineGpu::mark()): those numbered from
+  // park_from up to park_to. Between its first chain's end and its second chain they wait in host
+  // memory (EngineGpu::park()), so that the GPU memory of a session does not grow with its chunks.
+  size_t park_from[2] = {0, 0}, park_to[2] = {0, 0};
+  bool parked = false;
   // Zeroes the proof bytes; the slot's failure word (slot.h), not this call, withholds the proof
   // file. After finish_request()'s call, BatchOpening::put() and second() still run; second()
   // refills `path` and `second`.

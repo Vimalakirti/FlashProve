@@ -200,6 +200,23 @@ private:
   bool lean_ = false;
   unsigned cut_ = 0;       // value_ keeps depths 0 .. cut_, by number; if not lean, cut_ = log_n
   Card<Digest> value_, bottom_;
+  std::vector<Digest> value_off_, bottom_off_; // between park() and unpark()
+
+public:
+  // For EngineGpu::park(): the digests go to host memory and the GPU arrays are freed; unpark()
+  // copies them back, to new addresses. Nothing else may be called in between.
+  void park() {
+    auto down = [](Card<Digest> &from, std::vector<Digest> &to) {
+      to.resize(from.size());
+      from.to_host(to.data());
+      from.release();
+    };
+    down(value_, value_off_), down(bottom_, bottom_off_);
+  }
+  void unpark() {
+    value_.from_host(value_off_.data(), value_off_.size()), bottom_.from_host(bottom_off_.data(), bottom_off_.size());
+    value_off_.clear(), value_off_.shrink_to_fit(), bottom_off_.clear(), bottom_off_.shrink_to_fit();
+  }
 };
 
 } // namespace blk

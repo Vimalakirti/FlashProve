@@ -587,6 +587,8 @@ struct Prover {
   void session_binds(BatchBinds &binds, const blk::IndexName *table);
   void session_member_kv(Slot &s); // the ties' rows on the chunk's KV table: chain_member_and_seal()
   void session_kv_end();
+  void session_park(RequestPart &r, bool again = false);
+  void session_unpark(RequestPart &r);
   std::vector<AFront::TieHost> tie_hosts; // per layer group: its attention sub-proof's tie, for the chunk's end
   // Milestone 5c-2: per layer group, per earlier table t: what its merge onto t leaves (front.cuh).
   std::vector<std::vector<AFront::PrefixHost>> prefix_hosts;
