@@ -589,6 +589,7 @@ struct Prover {
   void session_kv_end();
   void session_park(RequestPart &r, bool again = false);
   void session_unpark(RequestPart &r);
+  void session_trim();             // after the close's second chains: the engine's work space and pool back to the driver
   std::vector<AFront::TieHost> tie_hosts; // per layer group: its attention sub-proof's tie, for the chunk's end
   // Milestone 5c-2: per layer group, per earlier table t: what its merge onto t leaves (front.cuh).
   std::vector<std::vector<AFront::PrefixHost>> prefix_hosts;

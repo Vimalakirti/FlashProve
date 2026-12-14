@@ -313,10 +313,15 @@ inline void Prover::session_park(RequestPart &r, bool again) {
   }
   const double t0 = epoch();
   const size_t bytes = e.park(blk::EngineGpu::Mark{r.park_from[0], r.park_from[1]}, blk::EngineGpu::Mark{r.park_to[0], r.park_to[1]});
-  e.release_work_space();
+  // After a first chain the next chunk's sub-proofs need the memory; in the close, the next slot's
+  // unpark reuses the pool's memory, and session_trim() returns it once after the last slot.
+  if (!again) e.release_work_space();
   r.parked = true;
   if (args.measure && !again)
     (void)closed_front.say_closed("measure: session chunk %d: %.3f GB of its proof's state moved to host memory in %.3f s\n", r.chunk, bytes / 1e9, epoch() - t0);
+}
+inline void Prover::session_trim() {
+  if (session_frame && opening_of_the_batch && opening_of_the_batch->engine) opening_of_the_batch->engine->release_work_space();
 }
 inline void Prover::session_unpark(RequestPart &r) {
   if (!session_frame || !r.parked || !opening_of_the_batch || !opening_of_the_batch->engine) return;

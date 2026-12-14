@@ -465,6 +465,7 @@ inline int Prover::end_the_batch(bool in_a_pass) {
         at_hand->order->second(b.slot[j].part);
         session_park(b.slot[j].part, true);
       }
+    session_trim(); // the pool's memory, kept from slot to slot above, goes back to the driver once
     CK(cudaDeviceSynchronize());
     // [own-test-engine-coins] Checks a sample of the shared and second chains' private randomness
     // before any byte of them leaves the process; finish_request() did so for the first chains.
