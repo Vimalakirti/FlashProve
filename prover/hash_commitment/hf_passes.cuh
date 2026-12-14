@@ -257,6 +257,59 @@ __global__ void __launch_bounds__(256) k_fold_group_rows(const int8_t *__restric
     *o = ext_of(element(*o) + blk::lazy::ired(sh[threadIdx.x]));
   }
 }
+// k_fold_group_rows's sums as k_fold_window4 forms its own: the eg[r] that a span of tops needs are
+// prepared once in shared memory, and a thread reads four adjacent cells as one word, so that one
+// prepared eg[r] serves four column classes (k_fold_group_rows prepares one for every cell). Thread t
+// adds the cells of classes 4 t mod 2^lo .. + 3; the threads of one class quad are then added in
+// shared memory, 128 at a time, as integers (the class keeps at most tops ld / 2^lo <= 2^22 terms of
+// at most 2^7, as there). Requires 2 <= lo <= 8, ld % 4 == 0, planes and panel at multiples of 4
+// bytes and ld / 2^lo <= SPAN.
+__global__ void __launch_bounds__(256) k_fold_group_rows4(const int8_t *__restrict__ planes, size_t panel, size_t Lp, size_t ld,
+                                                          int L, int tops, size_t ys, int lo, GroupRows gr, size_t base,
+                                                          const Ext *__restrict__ eg, Ext *__restrict__ acc) {
+  __shared__ blk::lazy::IPrep h[SPAN];
+  __shared__ blk::lazy::IAcc sh[128][4];
+  const int g = (int)(blockIdx.x / (unsigned)(2 * L)), i = (int)(blockIdx.x % (unsigned)(2 * L));
+  const int half = i >= L, low = half ? i - L : i;
+  const size_t wr = ld >> lo;
+  const int per = (int)(SPAN / wr); // tops a span
+  const int8_t *p = planes + (size_t)g * panel + (size_t)half * Lp * ld + (size_t)low * ld;
+  blk::lazy::IAcc s[4] = {blk::lazy::izero(), blk::lazy::izero(), blk::lazy::izero(), blk::lazy::izero()};
+  for (int t0 = 0; t0 < tops; t0 += per) {
+    const int nt = min(per, tops - t0);
+    __syncthreads();
+    for (size_t j = threadIdx.x; j < (size_t)nt * wr; j += blockDim.x) h[j] = blk::lazy::iprep(element(eg[(size_t)t0 * wr + j]));
+    __syncthreads();
+    for (int tt = 0; tt < nt; tt++) {
+      const int8_t *q = p + (size_t)(t0 + tt) * L * ld;
+      for (size_t c = 4 * (size_t)threadIdx.x; c < ld; c += 4 * (size_t)blockDim.x) {
+        const uint32_t word = *(const uint32_t *)(q + c);
+        const blk::lazy::IPrep e = h[(size_t)tt * wr + (c >> lo)];
+#pragma unroll
+        for (int j = 0; j < 4; j++) blk::lazy::imac(s[j], e, (int)(int8_t)(word >> (8 * j)));
+      }
+    }
+  }
+  const int quads = 1 << (lo - 2); // threads t and t + quads share their classes
+  for (int stride = 128; stride >= quads; stride >>= 1) {
+    __syncthreads();
+    if ((int)threadIdx.x >= stride && (int)threadIdx.x < 2 * stride)
+#pragma unroll
+      for (int j = 0; j < 4; j++) sh[threadIdx.x - stride][j] = s[j];
+    __syncthreads();
+    if ((int)threadIdx.x < stride)
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+#pragma unroll
+        for (int c = 0; c < 3; c++) s[j].l[c] += sh[threadIdx.x][j].l[c], s[j].h[c] += sh[threadIdx.x][j].h[c];
+  }
+  if ((int)threadIdx.x < quads) {
+    const size_t y = (half ? gr.y_hi[g] : gr.y_lo[g]) + (size_t)low * ys;
+    Ext *o = acc + ((y - base) << lo) + 4 * threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < 4; j++) o[j] = ext_of(element(o[j]) + blk::lazy::ired(s[j]));
+  }
+}
 // For HfColumns: turned[(c - c_first) stride + koff + i] = cell i of column c of one group's panel (as for
 // k_fold_groups: i < L the low bytes of row i, L <= i < 2 L the high bytes of row i - L), and 0 for
 // 2 L <= i < K, for c_first <= c < c_first + nc. Requires K % 64 == 0 and nc % 64 == 0. A thread
@@ -282,6 +335,37 @@ __global__ void __launch_bounds__(256) k_turn_group(const int8_t *__restrict__ p
   for (int e = threadIdx.x; e < 64 * 64; e += blockDim.x) {
     const int c = e / 64, i = e % 64;
     turned[(cb + c) * stride + koff + i0 + i] = t[i][c];
+  }
+}
+// k_turn_group's result, 16 bytes a thread for each read and each write: a thread block turns a tile
+// of 128 columns and 64 values of i. k_turn_group moves one byte a thread, and its turns took more of
+// a routed tensor's column walk than the products. Requires ld % 128 == 0, c_first % 128 == 0,
+// nc % 128 == 0, K % 64 == 0, planes and turned at multiples of 16 bytes, stride % 16 == 0 and
+// koff % 16 == 0, so that a tile lies in one top and every access is aligned.
+__global__ void __launch_bounds__(256) k_turn_group16(const int8_t *__restrict__ planes, size_t Lp, size_t ld, int L,
+                                                      size_t c_first, int8_t *__restrict__ turned, int stride, int koff) {
+  __shared__ __align__(16) int8_t t[64][128 + 16];
+  const size_t cb = (size_t)blockIdx.x * 128, c = c_first + cb, top = c / ld, q0 = c - top * ld;
+  const int i0 = blockIdx.y * 64;
+  for (int e = threadIdx.x; e < 64 * 8; e += 256) {
+    const int r = e >> 3, v = e & 7, i = i0 + r;
+    int4 val = make_int4(0, 0, 0, 0);
+    if (i < 2 * L) {
+      const int half = i >= L, low = half ? i - L : i;
+      val = *(const int4 *)(planes + (size_t)half * Lp * ld + (top * L + low) * ld + q0 + 16 * v);
+    }
+    *(int4 *)&t[r][16 * v] = val;
+  }
+  __syncthreads();
+  for (int e = threadIdx.x; e < 128 * 4; e += 256) {
+    const int cc = e >> 2, part = e & 3;
+    union {
+      int4 v;
+      int8_t b[16];
+    } u;
+#pragma unroll
+    for (int j = 0; j < 16; j++) u.b[j] = t[16 * part + j][cc];
+    *(int4 *)(turned + (cb + cc) * stride + koff + i0 + 16 * part) = u.v;
   }
 }
 // omega[row] = sum over cl of el[cl] acc[row 2^lo + cl].
@@ -645,6 +729,8 @@ struct HfFold : HfPass {
     const hcp::RoutedGroups G = hcp::routed_groups(x);
     if (G.panel_bytes() <= PLANES && lo >= 1 && G.ld % ((size_t)1 << lo) == 0) {
       const int most = (int)std::min<size_t>(hfp::GROUPS_A_LAUNCH, PLANES / G.panel_bytes());
+      const bool rows4 = lo >= 2 && lo <= 8 && G.ld % 4 == 0 && G.panel_bytes() % 4 == 0 && (G.Lp * G.ld) % 4 == 0 &&
+                         (G.ld >> lo) >= 1 && (G.ld >> lo) <= (size_t)hfp::SPAN;
       std::vector<hcp::RoutedGroup> batch;
       auto flush = [&] {
         hfp::GroupRows gr{};
@@ -656,7 +742,10 @@ struct HfFold : HfPass {
                                  planes + g * G.panel_bytes() + G.Lp * G.ld, G.ld, st);
           gr.y_lo[g] = r.y_lo, gr.y_hi[g] = r.y_hi;
         }
-        if (lo <= 8)
+        if (rows4)
+          hfp::k_fold_group_rows4<<<(unsigned)(batch.size() * 2 * G.L), 256, 0, st>>>(planes, G.panel_bytes(), G.Lp, G.ld, G.L, G.tops,
+                                                                                  (size_t)G.ys, lo, gr, x.off, eg, acc);
+        else if (lo <= 8)
           hfp::k_fold_group_rows<<<(unsigned)(batch.size() * 2 * G.L), 256, 0, st>>>(planes, G.panel_bytes(), G.Lp, G.ld, G.L, G.tops,
                                                                                  (size_t)G.ys, lo, gr, x.off, eg, acc);
         else {
@@ -856,6 +945,8 @@ struct HfColumns : HfPass {
       // groups go to one product of K = S GK rows: S times fewer sums written and joined into g
       // than a product per group (whose K = GK = 64 left the joins the most of the walk's time).
       const int most = (int)std::min({CPLANES / G.panel_bytes(), (size_t)TERMS / GK, CPLANES / (chunk * GK)});
+      // k_turn_group16's conditions; c0 is a multiple of chunk, and K and q GK are multiples of 64.
+      const bool wide_turns = G.ld % 128 == 0 && chunk % 128 == 0 && G.panel_bytes() % 16 == 0 && (G.Lp * G.ld) % 16 == 0;
       std::vector<hcp::RoutedGroup> batch;
       auto flush = [&] {
         const int S = (int)batch.size(), K = S * GK;
@@ -869,6 +960,12 @@ struct HfColumns : HfPass {
         }
         for (size_t c0 = 0; c0 < columns; c0 += chunk) {
           for (int q = 0; q < S; q++) {
+            if (wide_turns) {
+              hfp::k_turn_group16<<<dim3((unsigned)(chunk / 128), (unsigned)(GK / 64)), 256, 0, st>>>(
+                  planes + (size_t)q * G.panel_bytes(), G.Lp, G.ld, G.L, c0, turned, K, q * GK);
+              CK(cudaGetLastError());
+              continue;
+            }
             hfp::k_turn_group<<<dim3((unsigned)(chunk / 64), (unsigned)(GK / 64)), 256, 0, st>>>(planes + (size_t)q * G.panel_bytes(), G.Lp, G.ld, G.L,
                                                                                                GK, c0, chunk, turned, K, q * GK);
             CK(cudaGetLastError());
