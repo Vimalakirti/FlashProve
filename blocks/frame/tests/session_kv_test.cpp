@@ -30,8 +30,11 @@ using namespace blk;
 static const u64 KV_CLAIMS = 2;
 // PREFIX: the claims on each earlier table; 0, a second run: each chunk reads its own table only.
 static u64 PREFIX = KV_CLAIMS;
+// JOINT: a chunk tests its claims on all the tables that it reads in one joint test (a third run).
+static bool JOINT = false;
 static KvShapes toy_kv(const std::vector<std::string> &, const Parameters &) {
   KvShapes k;
+  k.joint = JOINT;
   k.m = KvMatrix{6, 8, KV_CLAIMS, PREFIX};
   k.after_links = [](Plan &p, unsigned chunk) { plan_scalars(p, "the targets of the rows on keys and values", "stand-in", (PREFIX ? chunk + 1 : 1) * KV_CLAIMS); };
   return k;
@@ -169,7 +172,8 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     r.lin = member_first_prove(P, r.x.r.lin, starts[0], std::move(rows), heavy);
     for (unsigned t = t0; t <= k; t++) {
       HeavyCpu kv_heavy(K, read[t]);
-      r.kv_lin.push_back(member_first_prove(P, r.x.kv[t - t0], starts[1 + t - t0], std::move(kv_rows[t]), kv_heavy));
+      const GroupId into = kv_joint(c.kv(), k) && t > t0 ? r.kv_lin[0].own : NONE_ID;
+      r.kv_lin.push_back(member_first_prove(P, r.x.kv[t - t0], starts[1 + t - t0], std::move(kv_rows[t]), kv_heavy, into));
     }
     BLK_REQUIRE(r.ch->seal(R_SEAL, r.seal), "a prover's channel does not refuse");
     r.ch->finish_inside_a_file();
@@ -223,10 +227,16 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     ProverContext P = lin_go_on(std::move(*r.P), chn);
     const LinSecond second = lin_second_prove(P, r.x.r.lin, r.lin, shared_P, shared);
     lin_second_tests_prove(P, r.x.r.lin, r.lin, second);
+    const u64 jm = kv_joint(c.kv(), k);
+    std::vector<LinFirst *> firsts;
     for (unsigned t = t0; t <= k; t++) {
       const LinSecond s2 = lin_second_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], *ks[t].P, ks[t].shared);
-      lin_second_tests_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], s2);
+      if (jm)
+        firsts.push_back(&r.kv_lin[t - t0]);
+      else
+        lin_second_tests_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], s2);
     }
+    if (jm) lin_joint_tests_prove(P, c.kv().lin.test_joint[jm], c.kv().lin.S.choice, firsts);
     chn.finish();
     P.st.require_all_tested();
     Writer place, file;
@@ -328,6 +338,10 @@ static int own_only() {
 
 int main() {
   if (own_only()) return std::printf("FAILED\n"), 1;
+  if (run_all()) return 1;
+  // Again with one joint test per chunk (KvShapes::joint): the same checks.
+  JOINT = true;
+  std::printf("with a joint test per chunk:\n");
   return run_all();
 }
 

@@ -495,6 +495,8 @@ class TestedIn {
  public:
   TestedIn(const GroupSize &g) : groups_{g} {}
   TestedIn(const GroupSize &g, const GroupSize &h) : groups_{g, h} {}
+  // g, then the groups of `more`.
+  TestedIn(const GroupSize &g, const std::vector<GroupSize> &more) : groups_{g} { groups_.insert(groups_.end(), more.begin(), more.end()); }
   TestedIn(const TestedIn &) = default;  // a move is a copy, so std::move leaves none empty
   TestedIn &operator=(const TestedIn &) = default;
   std::vector<GroupSize>::const_iterator begin() const { return groups_.begin(); }

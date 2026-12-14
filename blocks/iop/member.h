@@ -142,7 +142,8 @@ inline void member_rows_fit(const Statement &st, const LinShape &S, OracleId ind
 // segments and the proximity test that ends them. The committer's one-time test in the key file is
 // a batch of one: make_key_under() (blocks/frame/check_key.h) calls this function on its range
 // proof's claims, and check_key_under() calls the verifier's side.
-inline LinFirst member_first_prove(ProverContext &P, const LinPublic &x, OracleId index_masks, std::vector<TensorRow> pending, MemberHeavy &heavy) {
+// into: as in lin_first_rows() (blocks/iop/lin.h): NONE_ID, or the own group of an earlier part to join.
+inline LinFirst member_first_prove(ProverContext &P, const LinPublic &x, OracleId index_masks, std::vector<TensorRow> pending, MemberHeavy &heavy, GroupId into = NONE_ID) {
   member_rows_fit(P.st, P.ch.get(x.shape), index_masks, pending);
   std::vector<std::vector<Tensor>> g;
   for (const TensorRow &r : pending) g.push_back(r.g);
@@ -162,12 +163,12 @@ inline LinFirst member_first_prove(ProverContext &P, const LinPublic &x, OracleI
     one = std::move(pending[0]);
   }
   std::vector<E> w = heavy.combine(a);
-  return lin_first_prove(P, x, member_claim(std::move(one)), std::move(w));
+  return lin_first_prove(P, x, member_claim(std::move(one)), std::move(w), into);
 }
 
 // The verifier's side: false if BATT or LIN's first part rejects. No parameter carries data of
 // another request of the batch.
-[[nodiscard]] inline bool member_first_verify(VerifierContext &V, const LinPublic &x, OracleId index_masks, std::vector<TensorRow> pending, LinFirst &out) {
+[[nodiscard]] inline bool member_first_verify(VerifierContext &V, const LinPublic &x, OracleId index_masks, std::vector<TensorRow> pending, LinFirst &out, GroupId into = NONE_ID) {
   member_rows_fit(V.st, V.ch.get(x.shape), index_masks, pending);
   TensorRow one;
   if (pending.size() > 1) {
@@ -180,7 +181,7 @@ inline LinFirst member_first_prove(ProverContext &P, const LinPublic &x, OracleI
     one = std::move(pending[0]);
   }
   V.note("member: the claim's target", one.target);
-  return lin_first_verify(V, x, member_claim(std::move(one)), out);
+  return lin_first_verify(V, x, member_claim(std::move(one)), out, into);
 }
 
 }  // namespace blk

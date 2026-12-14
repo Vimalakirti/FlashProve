@@ -7,7 +7,9 @@
 // prover's interface to such tables, `IndexHolder` (blocks/iop/foldeq.h). For toy sizes, and as the
 // reference for GPU implementations (compared in prover/hash_commitment/tests/hf_lin_side_test.cu).
 #pragma once
+#include <algorithm>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,17 @@ inline Digest toy_configuration() {
   Digest d{};
   d.w[0] = 0x00796f74;
   return d;
+}
+
+// Runs body(from, to) over [0, n) in pieces whose bounds are multiples of `align`, on up to 32
+// threads (one if n is small). Each piece writes only its own range; nothing draws from Coins.
+template <class Body> inline void index_cpu_pieces(u64 n, u64 align, Body body) {
+  const u64 most = std::max<u64>(1, std::min<u64>(32, std::thread::hardware_concurrency()));
+  const u64 per = std::max<u64>(align, (n / most + align - 1) / align * align);
+  if (n <= per) return body((u64)0, n);
+  std::vector<std::thread> threads;
+  for (u64 from = 0; from < n; from += per) threads.emplace_back([&body, from, n, per] { body(from, std::min(n, from + per)); });
+  for (std::thread &t : threads) t.join();
 }
 
 class IndexCpu : public IndexHolder {
@@ -105,13 +118,16 @@ class IndexCpu : public IndexHolder {
     Side s;
     s.message.resize(shape_.rows() * c.ell), s.tail.resize(shape_.rows() * c.r), s.word.resize(shape_.rows() * c.n());
     coins.fill(s.tail.data(), s.tail.size());
-    const Encoder enc(c);
+    // The coins are drawn in one order, row by row, before the rows are encoded side by side.
     for (u64 r = 0; r < shape_.rows(); r++) {
       F *m = &s.message[r * c.ell];
       std::copy(&rows.a[r * rows.len], &rows.a[r * rows.len] + rows.len, m);
       coins.fill(m + shape_.plain(), shape_.pads());
-      enc.encode(m, s.tail.data() + r * c.r, &s.word[r * c.n()]);
     }
+    const Encoder enc(c);
+    index_cpu_pieces(shape_.rows(), 1, [&](u64 from, u64 to) {
+      for (u64 r = from; r < to; r++) enc.encode(&s.message[r * c.ell], s.tail.data() + r * c.r, &s.word[r * c.n()]);
+    });
     return s;
   }
   std::vector<F> column_at(u64 x) const {
@@ -122,10 +138,13 @@ class IndexCpu : public IndexHolder {
   }
   void commit(Coins &coins, const Digest &configuration) {
     tree_.reset(new OracleTree(index_tree(shape_, configuration), coins));
-    for (u64 x = 0; x < shape_.code.n(); x++) {
-      const std::vector<F> column = column_at(x);
-      tree_->set_leaf(x, column.data(), column.size());
-    }
+    // Pieces of whole multiples of 64 leaves: OracleTree marks set leaves in a std::vector<bool>.
+    index_cpu_pieces(shape_.code.n(), 64, [&](u64 from, u64 to) {
+      for (u64 x = from; x < to; x++) {
+        const std::vector<F> column = column_at(x);
+        tree_->set_leaf(x, column.data(), column.size());
+      }
+    });
     root_ = tree_->finish();
   }
 

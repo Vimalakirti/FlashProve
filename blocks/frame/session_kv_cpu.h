@@ -52,11 +52,14 @@ class KvHeavyCpu : public MemberHeavy {
       std::vector<E> rows(size_t(1) << S_.k_row(), E::zero());
       for (const Tensor &t : x) t.add_to(rows.data());
       std::vector<E> w(M_.columns, E::zero());
-      for (u64 y = 0; y < M_.rows; y++) {
-        if (rows[y] == E::zero()) continue;  // public: the weights follow from public challenges
-        const F *m = M_.a.data() + y * M_.columns;
-        for (u64 c = 0; c < M_.columns; c++) w[c] += rows[y] * E::from(m[c]);
-      }
+      // Columns side by side (index_cpu_pieces(), blocks/iop/index_cpu.h): each piece writes its own.
+      index_cpu_pieces(M_.columns, 64, [&](u64 from, u64 to) {
+        for (u64 y = 0; y < M_.rows; y++) {
+          if (rows[y] == E::zero()) continue;  // public: the weights follow from public challenges
+          const F *m = M_.a.data() + y * M_.columns;
+          for (u64 c = from; c < to; c++) w[c] += rows[y] * E::from(m[c]);
+        }
+      });
       w_.push_back(std::move(w));
     }
   }

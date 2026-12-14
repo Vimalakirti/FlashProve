@@ -71,6 +71,9 @@ struct KvShapes {
   // whose sub-proofs' rounds depend on the chunk (an attention sub-proof's reads of earlier tables).
   std::function<void(unsigned chunk)> before_chunk;
   unsigned most_chunks = 0;  // 0: `slots`; else at most this many chunks (a prefix of 2^lP positions holds 2^lP / T + 1)
+  // For tests (blocks/frame/tests/session_kv_test.cpp): a joint test (kv_joint()) without the lines
+  // kv-folded etc., which turn it on in the programs.
+  bool joint = false;
   std::string refused;
 };
 using KvOf = KvShapes (*)(const std::vector<std::string> &files, const Parameters &par);
@@ -84,26 +87,46 @@ struct KvSized {
   std::string refused;
 };
 
+// 0, or the number of KV tables whose claims chunk k tests in one joint test (LinSized::joint).
+inline u64 kv_joint(const KvSized &kv, unsigned k) { return kv.lin.joint.empty() ? 0 : k + 1 - kv_first_read(kv.m, k); }
+
 // A KV table's code has the rate of the weight table's code; 2^v rows, v at most the weight table's.
 // Its random tail hides the columns that are ever opened on it: a KV table is read by one test only,
 // its shared chain's (one-time, at the session's close), which opens S.fold.columns columns. The tail
 // is sized to that number, found upward from 0 (more random coordinates lengthen the code, and the
 // number of columns follows the code's rate and distances), and checked at the end.
-inline KvSized kv_sized(const Sized &z, const KvMatrix &m) {
+// The setting of a KV table's test: the run's, but with the line kv-work (blocks/frame/parameters.h),
+// if present, as the work bits of the positions drawn in its shared chain. Its request parts, on the
+// chunks' chains, draw no positions at the shared scope, so they are priced as under the run's.
+inline Setting kv_setting(const Sized &z) {
+  Setting s = z.d.set;
+  if (z.par.kv_lines) s.set_work(ErrorKind::QUERY, Scope::SHARED, z.par.kv_work);
+  return s;
+}
+
+// joint: 0, or the most KV tables that one chunk reads: then a chunk's claims on them are tested
+// by one joint test (kv_joint()), not by one test on each table.
+inline KvSized kv_sized(const Sized &z, const KvMatrix &m, u64 joint = 0) {
   KvSized k;
   k.m = m, k.codes = z.proof_codes;
   if (!(k.refused = z.refused).empty()) return k;
-  const Setting &s = z.d.set;
+  const Setting s = kv_setting(z);
   const Parameters &par = z.par;
   if (!m.rows || !m.claims || m.k_col < 1 || m.k_col > 40) return k.refused = "keys and values: the matrix has no rows, no claims, or no or too many columns", k;
   const unsigned v = std::min(par.table_rows_log, m.k_col - 1), k_lo = m.k_col - v;
   const unsigned rate_bits = par.table_log_n - ceil_log2(par.table_data + par.table_random);
   LinLines L;
   L.k_lo = k_lo, L.matrix_rows = m.rows;
-  L.folded = par.folded, L.omega = par.omega, L.own = par.own;
+  // The optional lines kv-folded, kv-omega, kv-own (blocks/frame/parameters.h) size the test's codes
+  // to a KV table's short messages; without them it borrows the weight table's lines.
+  if (par.kv_lines)
+    L.folded = par.kv_folded, L.omega = par.kv_omega, L.own = par.kv_own;
+  else
+    L.folded = par.folded, L.omega = par.omega, L.own = par.own;
   L.requests = par.slots, L.one_time = true, L.batch_scopes = true;
+  if (joint) L.joint = joint, L.masks_ahead = false;  // each claim's first fold has a fresh mask of the joint test
   const u64 most = std::max(m.claims, m.prefix_claims);
-  L.input_mask_rows = Send::mask_rows_for(most + (most > 1 ? batt_masks(m.k_col) : 0), (size_t)1 << par.own.mask_log_ell, par.answers);
+  L.input_mask_rows = Send::mask_rows_for(most + (most > 1 ? batt_masks(m.k_col) : 0), (size_t)1 << L.own.mask_log_ell, par.answers);
   if (!L.input_mask_rows) return k.refused = "keys and values: no number of mask rows holds the entries of a chunk's claims", k;
   u64 tail = 0;
   for (int turn = 0;; ++turn) {
@@ -185,11 +208,14 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
   const Subproofs &sub = sh.sub;
   const KvShapes kvs = kv_of(files, par);
   if (!(c.refused_ = kvs.refused).empty()) return c;
-  c.kv_ = kv_sized(z, kvs.m);
+  const unsigned most = kvs.most_chunks ? std::min<unsigned>(kvs.most_chunks, (unsigned)par.slots) : (unsigned)par.slots;
+  // With the lines kv-folded etc. (a format of their own) a chunk that reads earlier tables tests
+  // its claims on all the tables that it reads in one joint test.
+  c.kv_ = kv_sized(z, kvs.m, (par.kv_lines || kvs.joint) && kvs.m.prefix_claims ? most : 0);
   if (!(c.refused_ = c.kv_.refused).empty()) return c;
   const KvSized &kv = c.kv_;
   {
-    Plan p = new_chain(s, Scope::SHARED, false);
+    Plan p = new_chain(kv_setting(z), Scope::SHARED, false);
     plan_chain_start(p, "keys and values: shared chain", false);
     lin_plan_shared(p, kv.codes, kv.lin, kv.tree);
     plan_seal(p, "keys and values: shared chain");
@@ -201,12 +227,13 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
   for (const ReqLink &l : base.link)
     for (const ReqMessage &m : l.messages) leaf_class = std::max(leaf_class, m.leaf_class + 1);
   for (const OracleNotice &n : base.at_start) leaf_class = std::max(leaf_class, n.leaf_class + 1);
-  const unsigned most = kvs.most_chunks ? std::min<unsigned>(kvs.most_chunks, (unsigned)par.slots) : (unsigned)par.slots;
   for (unsigned k = 0; k < most; k++) {
     if (kvs.before_chunk) kvs.before_chunk(k);
     ChunkFixed f;
     f.chunk = k, f.shape = base;
     const unsigned t0 = kv_first_read(kv.m, k);
+    const u64 jm = kv_joint(kv, k);
+    const GroupSize &kv_own = jm ? kv.lin.joint[jm].stages[0].g : kv.lin.own.stages[0].g;
     for (unsigned t = t0; t <= k; t++) {
       OracleNotice n = kv.lin.input;
       n.leaf_class = leaf_class + (t - t0);  // so a chunk that reads its own table only has chunk 0's shape
@@ -219,7 +246,7 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
       plan_chain_start(p, "first chain", true);
       ReqSizes rz{z.d.link.group, z.d.last.stages, sub.open_rows, z.batch.own.stages[0].g, {}};
       rz.at_start_each.push_back(z.batch.own.stages[0].g);
-      for (unsigned t = t0; t <= k; t++) rz.at_start_each.push_back(kv.lin.own.stages[0].g);
+      for (unsigned t = t0; t <= k; t++) rz.at_start_each.push_back(kv_own);
       req_plan(p, kv.codes, f.shape, rz, sub.plan);
       if (sub.after_links) sub.after_links(p), p.begin_scope(Scope::REQUEST);
       if (kvs.after_links) kvs.after_links(p, k), p.begin_scope(Scope::REQUEST);
@@ -227,7 +254,7 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
       lin_plan_first(p, kv.codes, z.batch);
       for (unsigned t = t0; t <= k; t++) {
         plan_member_rows(p, "rows on keys and values", kv_claims_on(kv.m, t, k), kv.lin.S.k_col());
-        lin_plan_first(p, kv.codes, kv.lin);
+        lin_plan_first(p, kv.codes, kv.lin, jm);
       }
       plan_seal(p, "first chain");
       f.first = p.finish();
@@ -236,7 +263,10 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
       Plan p = new_chain(s, Scope::REQUEST, false);
       plan_chain_start(p, "second chain", true);
       lin_plan_second(p, kv.codes, z.batch, tree_sizes(kv.codes, {z.batch.input}));
-      for (unsigned t = t0; t <= k; t++) lin_plan_second(p, kv.codes, kv.lin, tree_sizes(kv.codes, {kv.lin.input}));
+      if (jm)
+        lin_plan_joint(p, kv.codes, kv.lin, jm, tree_sizes(kv.codes, {kv.lin.input}));
+      else
+        for (unsigned t = t0; t <= k; t++) lin_plan_second(p, kv.codes, kv.lin, tree_sizes(kv.codes, {kv.lin.input}));
       f.second = p.finish();
     }
     for (const Planned *pl : {&f.first, &f.second})
@@ -255,6 +285,7 @@ struct ChunkPublic {
   Public<u64> kv_claims, kv_prefix_claims;
   Public<u64> chunk;
   std::vector<LinPublic> kv;
+  Public<std::vector<IoppStage>> kv_joint;  // bound only if the chunk has a joint test (kv_joint())
 };
 // Parameters, then statement: the weight table, the leaf table's number, the request, its file's
 // words, the chunk's number and the names of KV tables 0 .. chunk (`kv_names`, at least chunk + 1).
@@ -273,6 +304,7 @@ inline ChunkPublic bind_chunk(Binder &b, const SessionConfigured &c, unsigned k,
   x.kv_shape = b.parameter("the test on a table of keys and values", c.kv().lin.S);
   x.kv_claims = b.parameter("rows on a table of keys and values", c.kv().m.claims);
   x.kv_prefix_claims = b.parameter("rows on an earlier table of keys and values", c.kv().m.prefix_claims);
+  if (const u64 jm = kv_joint(c.kv(), k)) x.kv_joint = b.parameter("the joint test on tables of keys and values", c.kv().lin.test_joint[jm]);
   if (more) more(b);
   bind_request_statement(b, x.r, weights, entry, request, file_words);
   x.chunk = b.statement("chunk", (u64)k);
@@ -396,8 +428,10 @@ struct ChunkInput {
       BLK_REQUIRE(r.kv_pending[i].size() == kv_claims_on(kv.m, (unsigned)(t0 + i), (unsigned)k), "session: the links leave another number of claims on a table of keys and values");
     if (!member_first_verify(*q.first_V, q.x.r.lin, r.index_masks, std::move(r.pending), q.w_first)) return no((int)k, q.first_ch.get(), "first chain: the rows on the table");
     q.kv_first.resize(nt);
+    const bool joint = kv_joint(kv, (unsigned)k) != 0;
     for (size_t i = 0; i < nt; i++)
-      if (!member_first_verify(*q.first_V, q.x.kv[i], r.kv_masks[i], std::move(r.kv_pending[i]), q.kv_first[i])) return no((int)k, q.first_ch.get(), "first chain: the rows on keys and values");
+      if (!member_first_verify(*q.first_V, q.x.kv[i], r.kv_masks[i], std::move(r.kv_pending[i]), q.kv_first[i], joint && i ? q.kv_first[0].own : NONE_ID))
+        return no((int)k, q.first_ch.get(), "first chain: the rows on keys and values");
     if (!q.first_ch->seal(R_SEAL, q.seal) || !q.first_ch->finish_inside_a_file()) return no((int)k, q.first_ch.get(), "first chain: its end");
     // A chunk stands at place k of every binding tree: in the weight table's, and in that of each KV
     // table that it reads. So no two chunks share a leaf, and no chunk stands for another.
@@ -464,12 +498,19 @@ struct ChunkInput {
     LinSecond second;
     if (!lin_second_verify(V, q.x.r.lin, q.w_first, w_V, w_shared, second)) return no((int)k, &second_ch, "second chain");
     if (!lin_second_tests_verify(V, q.x.r.lin, q.w_first, second)) return no((int)k, &second_ch, "second chain: a proximity test");
+    const bool joint = kv_joint(kv, (unsigned)k) != 0;
+    std::vector<LinFirst *> firsts;
     for (size_t t = t0; t <= k; t++) {
       const size_t i = t - t0;
       LinSecond s2;
       if (!lin_second_verify(V, q.x.kv[i], q.kv_first[i], *tb[t].V, tb[t].shared, s2)) return no((int)k, &second_ch, "second chain: keys and values");
-      if (!lin_second_tests_verify(V, q.x.kv[i], q.kv_first[i], s2)) return no((int)k, &second_ch, "second chain: keys and values, a proximity test");
+      if (joint)
+        firsts.push_back(&q.kv_first[i]);
+      else if (!lin_second_tests_verify(V, q.x.kv[i], q.kv_first[i], s2))
+        return no((int)k, &second_ch, "second chain: keys and values, a proximity test");
     }
+    if (joint && !lin_joint_tests_verify(V, V.ch.get(q.x.kv_joint), kv.lin.S.choice, firsts))
+      return no((int)k, &second_ch, "second chain: keys and values, the joint test");
     if (!second_ch.finish()) return no((int)k, &second_ch, "second chain: its end");
     V.st.require_all_tested();
   }

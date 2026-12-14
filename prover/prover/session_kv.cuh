@@ -61,6 +61,10 @@ inline int Prover::session_kv_table(Slot &s) {
       CK(cudaMemcpyAsync(K.g.xs(0), xin[g], (size_t)d * NT * sizeof(ResidualInt), cudaMemcpyDeviceToDevice));
     session_prefix_load(g);
     K.g.forward(1);
+    // This turn runs the group's forward computation and no row passes: the weight stream's order
+    // of uses (start(), weight_stream.cuh) has the row passes' uses next, so they are passed by
+    // here. Without it a model of two or more layer groups stops at the next group's first use.
+    weight_stream.row_passes_passed_by(g);
     fork_memory.arena_idle();
     CK(cudaMemcpyAsync(xin[g + 1], K.g.xs(NW * Lam), (size_t)d * NT * sizeof(ResidualInt), cudaMemcpyDeviceToDevice));
     for (int lam = 0; lam < Lam; lam++) {
@@ -204,7 +208,9 @@ inline void Prover::session_member_kv(Slot &s) {
       }
     }
     blk::KvHeavyCpu heavy(KS, kv_tables.at((size_t)t)->M);
-    s.part.kv_first.push_back(blk::member_first_prove(P, s.part.kv_lin[(size_t)t], run.frame().at_start().at(1 + (size_t)t), std::move(rows), heavy));
+    // With a joint test (blk::kv_joint()) the later tables' claims join the first table's own group.
+    const blk::GroupId into = blk::kv_joint(session_frame->kv(), (unsigned)k) && t ? s.part.kv_first[0].own : blk::NONE_ID;
+    s.part.kv_first.push_back(blk::member_first_prove(P, s.part.kv_lin[(size_t)t], run.frame().at_start().at(1 + (size_t)t), std::move(rows), heavy, into));
   }
   run.kv_slots().clear();
 }
@@ -220,12 +226,19 @@ inline void Prover::session_binds(BatchBinds &binds, const blk::IndexName *table
     for (int t = 0; t <= r.chunk; t++) seals.push_back(kv_tables.at((size_t)t)->seal);
     blk::bind_chunk_second(b, *sf, r.seal, shared, seals);
   };
-  binds.second_more = [this](blk::ProverContext &P, RequestPart &r) {
+  binds.second_more = [this, sf](blk::ProverContext &P, RequestPart &r) {
+    const blk::u64 jm = blk::kv_joint(sf->kv(), (unsigned)r.chunk);
+    std::vector<blk::LinFirst *> firsts;
     for (int t = 0; t <= r.chunk; t++) {
       KvTable &q = *kv_tables.at((size_t)t);
       const blk::LinSecond x = blk::lin_second_prove(P, r.kv_lin.at((size_t)t), r.kv_first.at((size_t)t), *q.P, q.shared);
-      blk::lin_second_tests_prove(P, r.kv_lin.at((size_t)t), r.kv_first.at((size_t)t), x);
+      if (jm)
+        firsts.push_back(&r.kv_first.at((size_t)t));
+      else
+        blk::lin_second_tests_prove(P, r.kv_lin.at((size_t)t), r.kv_first.at((size_t)t), x);
     }
+    // One proximity test for the chunk's claims on all the tables that it reads.
+    if (jm) blk::lin_joint_tests_prove(P, sf->kv().lin.test_joint[jm], sf->kv().lin.S.choice, firsts);
   };
 }
 

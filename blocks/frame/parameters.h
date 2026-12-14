@@ -76,6 +76,14 @@ struct GroupLine {
                   file's, uses `once-folded`
      once-ranges  in the key file: the multiplicities of the lookups by which the committer proves
                   that the table's entries are in their ranges
+   Then, optional, all three or none: `group` and `stages` for kv-folded, kv-omega, kv-own, the
+   three groups of the test on a session's tables of keys and values (blocks/frame/session_kv.h),
+   whose messages are far shorter than the weight table's. Without them those tests use the lines
+   folded, omega and own. With them, the line `kv-work B` follows: the bits of proof of work before
+   each drawing of positions in the shared chain of a table of keys and values (the shared column
+   of `work positions` for the weight table). Fewer bits draw more positions, so each round's
+   error stays at the target: a table of keys and values is small, and its positions are cheap
+   where a search of 2^28 hashes, once for each table and each round, is not.
    Then:
      ranges-part L      a part of such a lookup reads 2^L rows of the matrix (smaller parts: less
                         memory for the committer, a longer key file). blocks/frame/wf_frame.h
@@ -94,6 +102,9 @@ struct Parameters {
   unsigned work[5][3] = {};  // by ErrorKind (`FIELD` to `SMALL`, in the lines' order) and Scope
   unsigned salt = 0;
   GroupLine link, folded, omega, own, once_folded, once_omega, once_own, once_ranges;
+  bool kv_lines = false;  // the optional lines kv-folded, kv-omega, kv-own are present
+  GroupLine kv_folded, kv_omega, kv_own;
+  unsigned kv_work = 0;  // the line kv-work: positions' work bits in a KV table's shared chain
   unsigned ranges_part = 0;
   unsigned table_rows_log = 0, table_log_n = 0, block_log = 0;
   u64 table_data = 0, table_random = 0;
@@ -148,6 +159,8 @@ class StrictLines {
     return v;
   }
   std::string rest() const { return t_.substr(at_); }
+  // Whether the next line begins with `head` and a blank; reads nothing.
+  bool next_is(const std::string &head) const { return ok() && t_.compare(at_, head.size() + 1, head + " ") == 0; }
 
  private:
   const std::string &t_;
@@ -215,6 +228,16 @@ inline bool read_parameters(const std::string &text, Parameters &p, std::string 
   read_group(in, "once-omega", p.once_omega);
   read_group(in, "once-own", p.once_own);
   read_group(in, "once-ranges", p.once_ranges);
+  if (in.next_is("group kv-folded")) {
+    p.kv_lines = true;
+    read_group(in, "kv-folded", p.kv_folded);
+    read_group(in, "kv-omega", p.kv_omega);
+    read_group(in, "kv-own", p.kv_own);
+    if (in.ok() && (p.kv_own.log_n != p.kv_omega.log_n || p.kv_own.log_ell != p.kv_omega.log_ell)) in.refuse("parameter-own-code");
+    if (in.ok() && (p.kv_folded.mask_log_n != p.kv_omega.mask_log_n || p.kv_folded.mask_log_ell != p.kv_omega.mask_log_ell)) in.refuse("parameter-one-mask-code");
+    p.kv_work = (unsigned)one("kv-work", 0, 58);
+    if (p.kv_work >= p.sec) in.refuse("parameter-range: kv-work");
+  }
   p.ranges_part = (unsigned)one("ranges-part", 1, 40);
   if (in.ok() && (p.own.log_n != p.omega.log_n || p.own.log_ell != p.omega.log_ell || p.once_own.log_n != p.once_omega.log_n ||
                   p.once_own.log_ell != p.once_omega.log_ell))

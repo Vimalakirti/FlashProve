@@ -345,10 +345,15 @@ struct LinFirst {
   LinClaim claim;
 };
 
-inline void lin_first_rows(Statement &st, const LinShape &S, LinClaim claim, const std::vector<OracleId> &ids, LinFirst &out) {
+// into: NONE_ID, or the own group of an earlier first part on the same chain, which this one then
+// joins (a joint test: lin_joint_tests_prove()). A joint group needs a shape without masks sent
+// ahead and without a split of (Dot): each part would bring a fresh mask or a split's message of
+// its own, and the one test reads one of each.
+inline void lin_first_rows(Statement &st, const LinShape &S, LinClaim claim, const std::vector<OracleId> &ids, LinFirst &out, GroupId into = NONE_ID) {
   out.w = ids[0];
   out.claim = std::move(claim);
-  out.own = st.new_group("LIN: a request's own rows", S.w.code, S.own_mask_code);
+  if (into != NONE_ID) BLK_REQUIRE(!S.masks_ahead && !S.own_split_needed(), "LIN: a joint own group takes no masks sent ahead and no split");
+  out.own = into != NONE_ID ? into : st.new_group("LIN: a request's own rows", S.w.code, S.own_mask_code);
   std::vector<OracleId> inputs;
   for (const Unit &u : out.claim.masks) inputs.push_back(u.oracle);
   std::sort(inputs.begin(), inputs.end());
@@ -362,7 +367,7 @@ inline void lin_first_rows(Statement &st, const LinShape &S, LinClaim claim, con
 
 // w: g^T M, one entry for each column. After this call the caller may add claims of its own to the
 // group LinFirst::own; then it seals the chain.
-inline LinFirst lin_first_prove_on_shape(ProverContext &P, const LinShape &S, LinClaim claim, std::vector<E> w) {
+inline LinFirst lin_first_prove_on_shape(ProverContext &P, const LinShape &S, LinClaim claim, std::vector<E> w, GroupId into = NONE_ID) {
   const char *fault = lin_fault(P.st.codes(), S);
   BLK_REQUIRE(!fault, fault ? fault : "");
   BLK_REQUIRE(w.size() == (size_t(1) << S.k_col()), "LIN: W has one entry for each column");
@@ -375,16 +380,16 @@ inline LinFirst lin_first_prove_on_shape(ProverContext &P, const LinShape &S, Li
     out.mask = fold_mask_make(F, P);
     drafts.push_back(fold_mask_draft(P.st.codes(), F, out.mask));
   }
-  lin_first_rows(P.st, S, std::move(claim), lin_masks_as_drawn(P, send_prove(P, std::move(drafts))), out);
+  lin_first_rows(P.st, S, std::move(claim), lin_masks_as_drawn(P, send_prove(P, std::move(drafts))), out, into);
   return out;
 }
 
-inline bool lin_first_verify_on_shape(VerifierContext &V, const LinShape &S, LinClaim claim, LinFirst &out) {
+inline bool lin_first_verify_on_shape(VerifierContext &V, const LinShape &S, LinClaim claim, LinFirst &out, GroupId into = NONE_ID) {
   const char *fault = lin_fault(V.st.codes(), S);
   BLK_REQUIRE(!fault, fault ? fault : "");  // a bad shape is the caller's fault, not a proof's
   std::vector<OracleId> ids;
   if (!send_verify(V, lin_message_w(S), ids)) return false;
-  lin_first_rows(V.st, S, std::move(claim), ids, out);
+  lin_first_rows(V.st, S, std::move(claim), ids, out, into);
   if (V.notes) {  // values for comparing a second verifier block by block; no check reads them
     const VectorLay lay = vector_lay(V.st.codes(), S.w, S.w_rows_high);
     V.note("LIN: (Eval)'s target", out.claim.target);
@@ -711,12 +716,13 @@ inline void lin_bind_second(Binder &b, const Sealed &own, const Sealed &shared) 
   b.follows(shared);
 }
 
-inline LinFirst lin_first_prove(ProverContext &P, const LinPublic &x, LinClaim claim, std::vector<E> w) {
-  return lin_first_prove_on_shape(P, P.ch.get(x.shape), std::move(claim), std::move(w));
+// into: see lin_first_rows().
+inline LinFirst lin_first_prove(ProverContext &P, const LinPublic &x, LinClaim claim, std::vector<E> w, GroupId into = NONE_ID) {
+  return lin_first_prove_on_shape(P, P.ch.get(x.shape), std::move(claim), std::move(w), into);
 }
 // Contract (the plan's origin; what is not checked): see run_verifier() in blocks/chain/closed.h.
-[[nodiscard]] inline bool lin_first_verify(VerifierContext &V, const LinPublic &x, LinClaim claim, LinFirst &out) {
-  return lin_first_verify_on_shape(V, V.ch.get(x.shape), std::move(claim), out);
+[[nodiscard]] inline bool lin_first_verify(VerifierContext &V, const LinPublic &x, LinClaim claim, LinFirst &out, GroupId into = NONE_ID) {
+  return lin_first_verify_on_shape(V, V.ch.get(x.shape), std::move(claim), out, into);
 }
 // index: the table holder ("the keeper" in messages). It must hold the table that the chain's first
 // query names, made under the chain's configuration digest (a hash of the public files), or the
@@ -777,6 +783,29 @@ inline void lin_second_tests_prove(ProverContext &P, const LinPublic &x, LinFirs
 // Contract: see run_verifier() in blocks/chain/closed.h.
 [[nodiscard]] inline bool lin_second_tests_verify(VerifierContext &V, const LinPublic &x, LinFirst &first, const LinSecond &second) {
   return lin_second_tests_verify_on_shape(V, V.ch.get(x.shape), first, second);
+}
+
+// A joint test: the own groups of several LINs on one chain as one group (`firsts`, each made with
+// `into` = the first one's group, lin_first_rows()), tested once after every second part has added
+// its (Dot) row, in place of lin_second_tests_prove() for each. One proximity test batches all
+// their claims with random coefficients, as it batches the claims of one LIN's group; its stages
+// (`test`) are sized for the joint group (lin_joint_own(), blocks/frame/lin_frame.h), and the plan
+// prices it with all claims. Each mask message is still tested in one test only. Used for a session
+// chunk's claims on its tables of keys and values (blocks/frame/session_kv.h).
+inline void lin_joint_tests_prove(ProverContext &P, const std::vector<IoppStage> &test, const IoppChoice &choice, const std::vector<LinFirst *> &firsts) {
+  BLK_REQUIRE(!firsts.empty(), "LIN: a joint test of no group");
+  std::vector<OracleId> done;
+  for (const LinFirst *f : firsts) {
+    BLK_REQUIRE(f->own == firsts[0]->own && !f->mask.sent(), "LIN: a joint test over parts of different groups, or with a mask sent ahead");
+    done.push_back(f->w);
+  }
+  iopp_prove(P, firsts[0]->own, test, choice);
+  release_oracles(P, done);  // the caller releases the oracle messages of the claims' masks
+}
+[[nodiscard]] inline bool lin_joint_tests_verify(VerifierContext &V, const std::vector<IoppStage> &test, const IoppChoice &choice, const std::vector<LinFirst *> &firsts) {
+  BLK_REQUIRE(!firsts.empty(), "LIN: a joint test of no group");
+  for (const LinFirst *f : firsts) BLK_REQUIRE(f->own == firsts[0]->own, "LIN: a joint test over parts of different groups");
+  return iopp_verify(V, firsts[0]->own, test, choice);
 }
 
 // Moves a context to a later chain, whose Binder has followed the earlier chain's seal (checked in

@@ -51,6 +51,12 @@ _PROOF_SYSTEM_LINES: list[tuple[str, int | None]] = [
     ("ranges-part", 1),
     ("table", 6),
 ]
+# Optional, all or none, after the lines of once-ranges: the groups of the test on a session's tables
+# of keys and values and its line kv-work (blocks/frame/parameters.h).
+_KV_LINES: list[tuple[str, int | None]] = [
+    *(line for group in ("kv-folded", "kv-omega", "kv-own") for line in ((f"group {group}", 5), (f"stages {group}", None))),
+    ("kv-work", 1),
+]
 _PROOF_SYSTEM_VALUE = re.compile(r"0|[1-9][0-9]{0,14}")
 # The names of the value lines that follow, in their fixed order. Names ending in "?" are optional.
 # nminH is optional too, and may appear only right after lidb, where _read_lines inserts it.
@@ -497,7 +503,11 @@ def _read_lines(parameter_file: Path, data: bytes) -> dict[str, int]:
             1,
             f'expected "version {_VERSIONS[0]}". This package reads no other format.',
         )
-    for number, (name, count) in enumerate(_PROOF_SYSTEM_LINES, start=2):
+    proof_system_lines = list(_PROOF_SYSTEM_LINES)
+    at_kv = proof_system_lines.index(("ranges-part", 1))
+    if at_kv + 1 < len(lines) and lines[at_kv + 1].startswith("group kv-folded "):
+        proof_system_lines[at_kv:at_kv] = _KV_LINES
+    for number, (name, count) in enumerate(proof_system_lines, start=2):
         words = lines[number - 1].split(" ") if number <= len(lines) else []
         values = words[len(name.split(" ")) :]
         if (
@@ -511,7 +521,7 @@ def _read_lines(parameter_file: Path, data: bytes) -> dict[str, int]:
             reject(number, f'expected "{name}" and {how_many}, with one space between them.')
         if name in _ONLY_VALUE and int(values[0]) != _ONLY_VALUE[name]:
             reject(number, f"{name} is {values[0]}, expected {_ONLY_VALUE[name]}.")
-    first = len(_PROOF_SYSTEM_LINES) + 2  # the number of the line prof
+    first = len(proof_system_lines) + 2  # the number of the line prof
 
     value: dict[str, int] = {}
     expected = list(_LINE_ORDER)
