@@ -89,6 +89,9 @@ struct KvSized {
 
 // 0, or the number of KV tables whose claims chunk k tests in one joint test (LinSized::joint).
 inline u64 kv_joint(const KvSized &kv, unsigned k) { return kv.lin.joint.empty() ? 0 : k + 1 - kv_first_read(kv.m, k); }
+// With the joint tests: the session's close runs one shared chain for all its KV tables, with one
+// proximity test on their folded rows (LinSized::joint_u), not one chain a table.
+inline bool kv_one_shared_chain(const KvSized &kv) { return !kv.lin.joint_u.empty(); }
 
 // A KV table's code has the rate of the weight table's code; 2^v rows, v at most the weight table's.
 // Its random tail hides the columns that are ever opened on it: a KV table is read by one test only,
@@ -186,6 +189,11 @@ class SessionConfigured {
     return chunks_[k];
   }
   const Planned &kv_shared() const { return kv_shared_; }
+  // With kv_one_shared_chain(): the plan of the one shared chain of J tables, 1 <= J <= most_chunks().
+  const Planned &kv_shared_of(size_t J) const {
+    BLK_REQUIRE(J >= 1 && J < kv_shared_joint_.size(), "session: no shared chain of that many tables");
+    return kv_shared_joint_[J];
+  }
   const Planned &weight_shared() const { return base_->proof().chains[1].plan; }
 
  private:
@@ -195,6 +203,7 @@ class SessionConfigured {
   KvSized kv_;
   std::vector<ChunkFixed> chunks_;
   Planned kv_shared_;
+  std::vector<Planned> kv_shared_joint_;  // index J; [0] is kv_shared_, unused
 };
 
 inline SessionConfigured configure_session(const std::vector<std::string> &files, ShapesOf shapes, KvOf kv_of) {
@@ -221,6 +230,18 @@ inline SessionConfigured configure_session(const std::vector<std::string> &files
     plan_seal(p, "keys and values: shared chain");
     c.kv_shared_ = p.finish();
     if (!c.kv_shared_->holds()) return c.refused_ = "keys and values: shared chain: " + c.kv_shared_->why_not(), c;
+  }
+  if (kv_one_shared_chain(kv)) {
+    c.kv_shared_joint_.push_back(c.kv_shared_);
+    for (unsigned J = 1; J <= most; J++) {
+      Plan p = new_chain(kv_setting(z), Scope::SHARED, false);
+      plan_chain_start(p, "keys and values: the shared chain", false);
+      for (unsigned t = 0; t < J; t++) lin_plan_shared_fold(p, kv.codes, kv.lin, J, kv.tree);
+      lin_plan_shared_joint(p, kv.codes, kv.lin, J);
+      plan_seal(p, "keys and values: the shared chain");
+      c.kv_shared_joint_.push_back(p.finish());
+      if (!c.kv_shared_joint_.back()->holds()) return c.refused_ = "keys and values: the shared chain of " + std::to_string(J) + " tables: " + c.kv_shared_joint_.back()->why_not(), c;
+    }
   }
   const ReqShape &base = c.base_->fixed().shape;
   unsigned leaf_class = 0;
@@ -325,8 +346,30 @@ inline LinPublic bind_kv_shared(Binder &b, const SessionConfigured &c, const Ind
   b.configuration(c.base().fixed().configuration);
   return lin_bind_shared(b, c.kv().codes, c.kv().lin.S, table, root);
 }
+// With kv_one_shared_chain(): the one shared chain of the tables names[0 .. J - 1], each with the
+// root of its binding tree. The chain's random bytes are table 0's root, whose tree holds every
+// chunk's seal. `test`: the joint test of their folded rows (LinSized::test_joint_u[J]).
+inline std::vector<LinPublic> bind_kv_shared_all(Binder &b, const SessionConfigured &c, const std::vector<IndexName> &names, const std::vector<LinBindingRoot> &roots,
+                                                 Public<std::vector<IoppStage>> &test) {
+  const size_t J = names.size();
+  BLK_REQUIRE(J >= 1 && roots.size() == J && J < c.kv().lin.test_joint_u.size(), "session: a shared chain of keys and values without its tables");
+  b.configuration(c.base().fixed().configuration);
+  LinPublic x0;
+  lin_bind_parameters(b, c.kv().codes, c.kv().lin.S, x0);
+  test = b.parameter("the joint test of the tables' folded rows", c.kv().lin.test_joint_u[J]);
+  std::vector<LinPublic> xs;
+  for (size_t t = 0; t < J; t++) {
+    LinPublic x = x0;
+    lin_bind_table(b, names[t], x);
+    const Public<Digest> root = b.statement("the binding tree's root", roots[t].digest());
+    if (!t) b.random_bytes_are(root);
+    x.places = roots[t].places();
+    xs.push_back(x);
+  }
+  return xs;
+}
 // A chunk's second chain follows its own seal, the weight table's shared chain and the KV shared
-// chains of the tables that it reads, in order.
+// chains of the tables that it reads, in order (with kv_one_shared_chain(), the one chain).
 inline void bind_chunk_second(Binder &b, const SessionConfigured &c, const Sealed &own, const Sealed &weights, const std::vector<Sealed> &kv) {
   b.configuration(c.base().fixed().configuration);
   b.follows(own), b.follows(weights);
@@ -471,10 +514,35 @@ struct ChunkInput {
     Sealed seal;
   };
   std::vector<Table> tb(J);
-  for (size_t t = 0; t < J; t++) {
+  for (size_t t = 0; t < J; t++)
     for (size_t k = t + 1; k < J; k++)
       if (kv_first_read(kv.m, (unsigned)k) <= t && !(ch[k].kv_root[t].digest() == ch[t].kv_root[t].digest()))
         return no((int)k, nullptr, "the chunks lead to different binding trees of a table of keys and values");
+  // With one shared chain for all tables: tb[0] holds its binder, rounds, context and seal; every
+  // table's LinShared is in tb[t].shared, and its context is tb[0].V.
+  const bool one_chain = kv_one_shared_chain(kv);
+  if (one_chain) {
+    Table &q = tb[0];
+    std::vector<IndexName> names_j;
+    std::vector<LinBindingRoot> roots_j;
+    for (size_t t = 0; t < J; t++) names_j.push_back(ch[t].name), roots_j.push_back(ch[t].kv_root[t]);
+    Public<std::vector<IoppStage>> test;
+    q.b.reset(new Binder(LABEL_KV_SHARED_CHAIN, c.kv_shared_of(J)));
+    const std::vector<LinPublic> xs = bind_kv_shared_all(*q.b, c, names_j, roots_j, test);
+    q.chn.reset(new VerifierRounds(*q.b, sfile, session));
+    q.V.reset(new VerifierContext(xs[0].codes, *q.chn));
+    std::vector<LinShared *> all;
+    for (size_t t = 0; t < J; t++) {
+      tb[t].x = xs[t];
+      if (!lin_shared_verify(*q.V, xs[t], TableTest::ONE_TIME, TableRead(ch[t].key), tb[t].shared, t ? tb[0].shared.group_u : NONE_ID))
+        return no(-1, q.chn.get(), "the shared chain of keys and values");
+      all.push_back(&tb[t].shared);
+    }
+    if (!lin_shared_joint_tests_verify(*q.V, q.V->ch.get(test), kv.lin.S.choice, all)) return no(-1, q.chn.get(), "the shared chain of keys and values: the joint test");
+    if (!q.chn->seal(R_SEAL, q.seal) || !q.chn->finish_inside_a_file()) return no(-1, q.chn.get(), "the shared chain of keys and values: its end");
+    q.V->st.require_all_tested();
+  }
+  for (size_t t = 0; t < J && !one_chain; t++) {
     Table &q = tb[t];
     q.b.reset(new Binder(LABEL_KV_SHARED_CHAIN, c.kv_shared()));
     q.x = bind_kv_shared(*q.b, c, ch[t].name, ch[t].kv_root[t]);
@@ -490,7 +558,10 @@ struct ChunkInput {
     Chunk &q = ch[k];
     const unsigned t0 = kv_first_read(kv.m, (unsigned)k);
     std::vector<Sealed> kv_seals;
-    for (size_t t = t0; t <= k; t++) kv_seals.push_back(tb[t].seal);
+    if (one_chain)
+      kv_seals.push_back(tb[0].seal);
+    else
+      for (size_t t = t0; t <= k; t++) kv_seals.push_back(tb[t].seal);
     Binder b(LABEL_CHUNK_SECOND_CHAIN, c.chunk((unsigned)k).second);
     bind_chunk_second(b, c, q.seal, w_seal, kv_seals);
     VerifierRounds second_ch(b, *q.file, session);
@@ -503,7 +574,7 @@ struct ChunkInput {
     for (size_t t = t0; t <= k; t++) {
       const size_t i = t - t0;
       LinSecond s2;
-      if (!lin_second_verify(V, q.x.kv[i], q.kv_first[i], *tb[t].V, tb[t].shared, s2)) return no((int)k, &second_ch, "second chain: keys and values");
+      if (!lin_second_verify(V, q.x.kv[i], q.kv_first[i], *tb[one_chain ? 0 : t].V, tb[t].shared, s2)) return no((int)k, &second_ch, "second chain: keys and values");
       if (joint)
         firsts.push_back(&q.kv_first[i]);
       else if (!lin_second_tests_verify(V, q.x.kv[i], q.kv_first[i], s2))

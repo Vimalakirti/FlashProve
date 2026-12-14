@@ -435,7 +435,14 @@ template <class Channel> inline std::vector<E> lin_draw(Channel &ch, const char 
   for (E &e : x) e = from.draw();
   return x;
 }
-inline void lin_shared_groups(Statement &st, const LinShape &S, LinShared &out) {
+// into: NONE_ID, or the group of an earlier table's folded row on the same chain, which then takes
+// this table's folded row and Omega too: one joint test (lin_shared_joint_tests_prove()) for all.
+inline void lin_shared_groups(Statement &st, const LinShape &S, LinShared &out, GroupId into = NONE_ID) {
+  if (into != NONE_ID) {
+    BLK_REQUIRE(!S.shared_split_needed() && !S.masks_ahead, "LIN: a joint test of folded rows needs Omega in the folded row's group and no masks sent ahead");
+    out.group_u = out.group_omega = into;
+    return;
+  }
   out.group_u = st.new_group("LIN: the folded row", S.fold.u.code, S.shared_mask_code);
   out.group_omega = S.shared_split_needed() ? st.new_group("LIN: Omega", S.omega.code, S.shared_mask_code) : out.group_u;
 }
@@ -488,14 +495,14 @@ inline bool lin_begin(IndexHolder &index, const LinShape &S, std::unique_ptr<Lin
 //   compares that with the test for which the plan's errors were computed, where the point and the
 //   columns are drawn. No later test may be the first.
 inline void lin_shared_prove_on_shape(ProverContext &P, const LinShape &S, u64 places, TableTest test, IndexHolder &index, const IndexRecord &rec, std::unique_ptr<LinBegun> begun,
-                             LinShared &out) {
+                             LinShared &out, GroupId into = NONE_ID) {
   const char *fault = lin_fault(P.st.codes(), S);
   BLK_REQUIRE(!fault, fault ? fault : "");
   BLK_REQUIRE(test != TableTest::LINK, "LIN: a test on the table is the one-time test or a later one");
   BLK_REQUIRE(begun != nullptr, "LIN: the batch has not been counted against the table's copy");
   out.psi = lin_draw(P.ch, R_LIN_POINT, S.k_col());
   P.ch.require_table(priced_table(S.fold.index, test)), P.ch.require_sharing(places);
-  lin_shared_groups(P.st, S, out);
+  lin_shared_groups(P.st, S, out, into);
   BlockSums blocks{out.psi.data(), S.k_lo, S.matrix_rows, {}};
   std::vector<OracleDraft> with;
   std::vector<OracleId> with_ids;
@@ -524,14 +531,14 @@ inline void lin_shared_prove_on_shape(ProverContext &P, const LinShape &S, u64 p
 }
 
 // table: see lin_shared_verify().
-inline bool lin_shared_verify_on_shape(VerifierContext &V, const LinShape &S, u64 places, TableTest test, const TableRead &table, LinShared &out) {
+inline bool lin_shared_verify_on_shape(VerifierContext &V, const LinShape &S, u64 places, TableTest test, const TableRead &table, LinShared &out, GroupId into = NONE_ID) {
   const char *fault = lin_fault(V.st.codes(), S);
   BLK_REQUIRE(!fault, fault ? fault : "");
   BLK_REQUIRE(test != TableTest::LINK, "LIN: a test on the table is the one-time test or a later one");
   out.psi = lin_draw(V.ch, R_LIN_POINT, S.k_col());
   V.ch.require_table(priced_table(S.fold.index, test));  // see `lin_shared_prove_on_shape`
   V.ch.require_sharing(places);                          // see there
-  lin_shared_groups(V.st, S, out);
+  lin_shared_groups(V.st, S, out, into);
   std::vector<OracleNotice> with = lin_message_u(S);
   with.erase(with.begin());
   std::vector<OracleId> with_ids;
@@ -571,6 +578,23 @@ inline void lin_release(ProverContext &shared_P, const LinShared &x) {
 inline bool lin_shared_tests_verify_on_shape(VerifierContext &V, const LinShape &S, LinShared &x) {
   if (!iopp_verify(V, x.group_u, S.test_u, S.choice, std::move(x.mask))) return false;
   return !S.shared_split_needed() || iopp_verify(V, x.group_omega, S.test_omega, S.choice);
+}
+// The shared chain's one proximity test on the folded rows and Omegas of several tables, which
+// lin_shared_prove() put into one group (`into`). test: LinSized::test_joint_u[m] for m tables.
+inline void lin_shared_joint_tests_prove(ProverContext &P, const std::vector<IoppStage> &test, const IoppChoice &choice, const std::vector<LinShared *> &xs) {
+  BLK_REQUIRE(!xs.empty(), "LIN: a joint test of no folded row");
+  std::vector<OracleId> done;
+  for (const LinShared *x : xs) {
+    BLK_REQUIRE(x->group_u == xs[0]->group_u && !x->mask.sent(), "LIN: a joint test over folded rows of different groups, or with a mask sent ahead");
+    done.push_back(x->u.oracle);
+  }
+  iopp_prove(P, xs[0]->group_u, test, choice);
+  release_oracles(P, done);  // the folded rows are the largest objects that a batch creates
+}
+[[nodiscard]] inline bool lin_shared_joint_tests_verify(VerifierContext &V, const std::vector<IoppStage> &test, const IoppChoice &choice, const std::vector<LinShared *> &xs) {
+  BLK_REQUIRE(!xs.empty(), "LIN: a joint test of no folded row");
+  for (const LinShared *x : xs) BLK_REQUIRE(x->group_u == xs[0]->group_u, "LIN: a joint test over folded rows of different groups");
+  return iopp_verify(V, xs[0]->group_u, test, choice);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -727,12 +751,12 @@ inline LinFirst lin_first_prove(ProverContext &P, const LinPublic &x, LinClaim c
 // index: the table holder ("the keeper" in messages). It must hold the table that the chain's first
 // query names, made under the chain's configuration digest (a hash of the public files), or the
 // process ends.
-inline void lin_shared_prove(ProverContext &P, const LinPublic &x, TableTest test, IndexHolder &index, std::unique_ptr<LinBegun> begun, LinShared &out) {
+inline void lin_shared_prove(ProverContext &P, const LinPublic &x, TableTest test, IndexHolder &index, std::unique_ptr<LinBegun> begun, LinShared &out, GroupId into = NONE_ID) {
   const IndexName &name = P.ch.get(x.table);
   BLK_REQUIRE(index.commitment() == name.commitment, "LIN: the keeper holds another table than the chain's first query names");
   BLK_REQUIRE(index.configuration() == P.ch.configuration(), "LIN: the table's tree starts from another configuration's digest than the chain names");
   out.bound = x;
-  lin_shared_prove_on_shape(P, P.ch.get(x.shape), x.places, test, index, name.record, std::move(begun), out);
+  lin_shared_prove_on_shape(P, P.ch.get(x.shape), x.places, test, index, name.record, std::move(begun), out, into);
 }
 // table: reads and checks the named table's columns (TableRead, foldeq.h). The one-time test takes any IndexReader. A
 // later test needs a TestedTable made under the plan's Setting (target in bits, proof-of-work bits and so on): given a
@@ -741,14 +765,14 @@ inline void lin_shared_prove(ProverContext &P, const LinPublic &x, TableTest tes
 // check_entry_if_tested() (for cp_verify); no caller can unless it defines
 // BLK_TESTED_TABLE_FOR_A_TEST (tests, two toy tools).
 // Contract: see run_verifier() in blocks/chain/closed.h.
-[[nodiscard]] inline bool lin_shared_verify(VerifierContext &V, const LinPublic &x, TableTest test, const TableRead &table, LinShared &out) {
+[[nodiscard]] inline bool lin_shared_verify(VerifierContext &V, const LinPublic &x, TableTest test, const TableRead &table, LinShared &out, GroupId into = NONE_ID) {
   const IndexReader &key = table.reader();
   const IndexName &name = V.ch.get(x.table);
   BLK_REQUIRE(key.commitment() == name.commitment && record_bytes(key.record()) == record_bytes(name.record),
               "LIN: the key is another table's than the chain's first query names");
   BLK_REQUIRE(key.configuration() == V.ch.configuration(), "LIN: the table's tree starts from another configuration's digest than the chain names");
   out.bound = x;
-  return lin_shared_verify_on_shape(V, V.ch.get(x.shape), x.places, test, table, out);
+  return lin_shared_verify_on_shape(V, V.ch.get(x.shape), x.places, test, table, out, into);
 }
 inline void lin_shared_tests_prove(ProverContext &P, const LinPublic &x, LinShared &s) { lin_shared_tests_prove_on_shape(P, P.ch.get(x.shape), s); }
 // Contract: see run_verifier() in blocks/chain/closed.h.

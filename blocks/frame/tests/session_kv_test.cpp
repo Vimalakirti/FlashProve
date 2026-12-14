@@ -204,7 +204,27 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     Sealed seal;
   };
   std::vector<KvShared> ks(J);
-  for (unsigned t = 0; t < J; t++) {
+  // With the joint tests: one shared chain for all tables (ks[0] holds it), one test of their folded rows.
+  const bool one_chain = kv_one_shared_chain(c.kv());
+  if (one_chain) {
+    KvShared &q = ks[0];
+    std::vector<LinBindingRoot> roots;
+    for (unsigned t = 0; t < J; t++) roots.push_back(kv_binding[t]->root());
+    Public<std::vector<IoppStage>> test;
+    q.b.reset(new Binder(LABEL_KV_SHARED_CHAIN, c.kv_shared_of(J)));
+    const std::vector<LinPublic> xs = bind_kv_shared_all(*q.b, c, std::vector<IndexName>(names.begin(), names.begin() + J), roots, test);
+    q.chn.reset(new ProverRounds(*q.b, Digest{}, sfile));
+    q.P.reset(new ProverContext(xs[0].codes, *q.chn, engine, coins));
+    std::vector<LinShared *> all;
+    for (unsigned t = 0; t < J; t++) {
+      lin_shared_prove(*q.P, xs[t], TableTest::ONE_TIME, *KT[t], std::move(kv_begun[t]), ks[t].shared, t ? ks[0].shared.group_u : NONE_ID);
+      all.push_back(&ks[t].shared);
+    }
+    lin_shared_joint_tests_prove(*q.P, q.P->ch.get(test), c.kv().lin.S.choice, all);
+    BLK_REQUIRE(q.chn->seal(R_SEAL, q.seal), "a prover's channel does not refuse");
+    q.chn->finish_inside_a_file();
+  }
+  for (unsigned t = 0; t < J && !one_chain; t++) {
     KvShared &q = ks[t];
     q.b.reset(new Binder(LABEL_KV_SHARED_CHAIN, c.kv_shared()));
     const LinPublic x = bind_kv_shared(*q.b, c, names[t], kv_binding[t]->root());
@@ -220,7 +240,10 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     Chunk &r = ch[k];
     const unsigned t0 = kv_first_read(c.kv().m, k);
     std::vector<Sealed> kv_seals;
-    for (unsigned t = t0; t <= k; t++) kv_seals.push_back(ks[t].seal);
+    if (one_chain)
+      kv_seals.push_back(ks[0].seal);
+    else
+      for (unsigned t = t0; t <= k; t++) kv_seals.push_back(ks[t].seal);
     Binder b(LABEL_CHUNK_SECOND_CHAIN, c.chunk(k).second);
     bind_chunk_second(b, c, r.seal, shared_seal, kv_seals);
     ProverRounds chn(b, toy_random_bytes(coin_seed + 200 + k), r.second);
@@ -230,7 +253,7 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     const u64 jm = kv_joint(c.kv(), k);
     std::vector<LinFirst *> firsts;
     for (unsigned t = t0; t <= k; t++) {
-      const LinSecond s2 = lin_second_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], *ks[t].P, ks[t].shared);
+      const LinSecond s2 = lin_second_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], *ks[one_chain ? 0 : t].P, ks[t].shared);
       if (jm)
         firsts.push_back(&r.kv_lin[t - t0]);
       else
@@ -248,7 +271,7 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     out.files.push_back(file.bytes());
   }
   lin_release(shared_P, shared);
-  for (KvShared &q : ks) lin_release(*q.P, q.shared);
+  for (unsigned t = 0; t < J; t++) lin_release(*ks[one_chain ? 0 : t].P, ks[t].shared);
   return out;
 }
 

@@ -223,7 +223,10 @@ inline void Prover::session_binds(BatchBinds &binds, const blk::IndexName *table
   binds.second_plan = [sf](const RequestPart &r) -> const blk::Planned & { return sf->chunk((unsigned)r.chunk).second; };
   binds.second_of = [this, sf](blk::Binder &b, const RequestPart &r, const blk::Sealed &shared) {
     std::vector<blk::Sealed> seals;
-    for (int t = 0; t <= r.chunk; t++) seals.push_back(kv_tables.at((size_t)t)->seal);
+    if (blk::kv_one_shared_chain(sf->kv()))
+      seals.push_back(kv_tables.at(0)->seal);  // the one shared chain of all tables
+    else
+      for (int t = 0; t <= r.chunk; t++) seals.push_back(kv_tables.at((size_t)t)->seal);
     blk::bind_chunk_second(b, *sf, r.seal, shared, seals);
   };
   binds.second_more = [this, sf](blk::ProverContext &P, RequestPart &r) {
@@ -231,7 +234,8 @@ inline void Prover::session_binds(BatchBinds &binds, const blk::IndexName *table
     std::vector<blk::LinFirst *> firsts;
     for (int t = 0; t <= r.chunk; t++) {
       KvTable &q = *kv_tables.at((size_t)t);
-      const blk::LinSecond x = blk::lin_second_prove(P, r.kv_lin.at((size_t)t), r.kv_first.at((size_t)t), *q.P, q.shared);
+      blk::ProverContext &shared_P = blk::kv_one_shared_chain(sf->kv()) ? *kv_tables.at(0)->P : *q.P;
+      const blk::LinSecond x = blk::lin_second_prove(P, r.kv_lin.at((size_t)t), r.kv_first.at((size_t)t), shared_P, q.shared);
       if (jm)
         firsts.push_back(&r.kv_first.at((size_t)t));
       else
@@ -257,20 +261,45 @@ inline int Prover::session_kv_close() {
       printf("internal error: slot %zu does not hold chunk %zu\n", k, k);
       exit(4);
     }
-  for (size_t k = 0; k < J; k++) {
+  // Table k is read by chunks k .. J - 1, each at its own place.
+  for (size_t k = 0; k < J; k++)
+    for (size_t r = k; r < J; r++) kv_tables[k]->binding->put(r, batch.slot[r].part.seal.digest());
+  // Proof of work on the batch's GPU engine, as the weight table's chains do (prover/prover/isk.cuh).
+  blk::EngineGpu *const engine = opening_of_the_batch->engine.get();
+  auto search = [engine, &work_s, &work_rounds](const blk::ChainPrefix &p, unsigned bits) {
+    const double w0 = epoch();
+    const auto nonce = engine->search_nonce(p, bits);
+    work_s += epoch() - w0, work_rounds++;
+    return nonce;
+  };
+  // With the joint tests: one shared chain for all tables, held by table 0, and one proximity test
+  // on their folded rows (blocks/frame/session_kv.h, kv_one_shared_chain()).
+  const bool one_chain = blk::kv_one_shared_chain(sf.kv());
+  if (one_chain) {
+    KvTable &q = *kv_tables[0];
+    std::vector<blk::IndexName> names;
+    std::vector<blk::LinBindingRoot> roots;
+    for (size_t k = 0; k < J; k++) names.push_back(kv_tables[k]->name), roots.push_back(kv_tables[k]->binding->root());
+    blk::Public<std::vector<blk::IoppStage>> test;
+    q.b = std::make_unique<blk::Binder>(blk::LABEL_KV_SHARED_CHAIN, sf.kv_shared_of(J));
+    const std::vector<blk::LinPublic> xs = blk::bind_kv_shared_all(*q.b, sf, names, roots, test);
+    q.chn = std::make_unique<blk::ProverRounds>(*q.b, blk::Digest{}, sfile, search);
+    q.P = std::make_unique<blk::ProverContext>(xs[0].codes, *q.chn, *engine, *batch.coins);
+    std::vector<blk::LinShared *> all;
+    for (size_t k = 0; k < J; k++) {
+      KvTable &t = *kv_tables[k];
+      blk::lin_shared_prove(*q.P, xs[k], blk::TableTest::ONE_TIME, *t.index, std::move(t.begun), t.shared, k ? q.shared.group_u : blk::NONE_ID);
+      all.push_back(&t.shared);
+    }
+    blk::lin_shared_joint_tests_prove(*q.P, q.P->ch.get(test), sf.kv().lin.S.choice, all);
+    BLK_REQUIRE(q.chn->seal(blk::R_SEAL, q.seal), "a prover's channel does not refuse");
+    q.chn->finish_inside_a_file();
+  }
+  for (size_t k = 0; k < J && !one_chain; k++) {
     KvTable &t = *kv_tables[k];
-    // Table k is read by chunks k .. J - 1, each at its own place.
-    for (size_t r = k; r < J; r++) t.binding->put(r, batch.slot[r].part.seal.digest());
     t.b = std::make_unique<blk::Binder>(blk::LABEL_KV_SHARED_CHAIN, sf.kv_shared());
     const blk::LinPublic x = blk::bind_kv_shared(*t.b, sf, t.name, t.binding->root());
-    // Proof of work on the batch's GPU engine, as the weight table's chains do (prover/prover/isk.cuh).
-    blk::EngineGpu *engine = opening_of_the_batch->engine.get();
-    t.chn = std::make_unique<blk::ProverRounds>(*t.b, blk::Digest{}, sfile, [engine, &work_s, &work_rounds](const blk::ChainPrefix &p, unsigned bits) {
-      const double w0 = epoch();
-      const auto nonce = engine->search_nonce(p, bits);
-      work_s += epoch() - w0, work_rounds++;
-      return nonce;
-    });
+    t.chn = std::make_unique<blk::ProverRounds>(*t.b, blk::Digest{}, sfile, search);
     t.P = std::make_unique<blk::ProverContext>(x.codes, *t.chn, *opening_of_the_batch->engine, *batch.coins);
     blk::lin_shared_prove(*t.P, x, blk::TableTest::ONE_TIME, *t.index, std::move(t.begun), t.shared);
     blk::lin_shared_tests_prove(*t.P, x, t.shared);
@@ -332,7 +361,8 @@ inline void Prover::session_unpark(RequestPart &r) {
 // Frees the KV tables at the batch's end; zeroes their matrices.
 inline void Prover::session_kv_end() {
   for (auto &t : kv_tables) {
-    if (t->P) blk::lin_release(*t->P, t->shared);
+    if (t->P || (!kv_tables.empty() && kv_tables[0]->P && blk::kv_one_shared_chain(session_frame->kv())))
+      blk::lin_release(t->P ? *t->P : *kv_tables[0]->P, t->shared);
     t->M.wipe();
     if (!t->kx.empty()) explicit_bzero(t->kx.data(), t->kx.size() * 2);
     if (!t->v.empty()) explicit_bzero(t->v.data(), t->v.size() * 2);

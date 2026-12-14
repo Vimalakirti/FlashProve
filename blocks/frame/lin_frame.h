@@ -68,6 +68,11 @@ struct LinSized {
   // members, so its first stage has more rows; the codes are the own group's.
   std::vector<TestSizes> joint;
   std::vector<std::vector<IoppStage>> test_joint;
+  // Also with lines.joint, unless Omega is split from the folded row: joint_u[m] and test_joint_u[m] size the shared chain's joint test of m
+  // tables' folded rows (lin_shared_joint_tests_prove(), blocks/iop/lin.h): m copies of the folded
+  // group's members (the folded row and Omega), the folded group's codes.
+  std::vector<TestSizes> joint_u;
+  std::vector<std::vector<IoppStage>> test_joint_u;
   u64 batches = 0;               // batches, counted when begun, that one stored table (the first or a leaf) allows
   std::string refused;           // not empty: why these sizes are not valid
 };
@@ -162,6 +167,16 @@ inline LinSized lin_sized(const Setting &s, const LinLines &L, const TableSize &
     GroupSize g = shape_of(line_name("own"), L.own, k, true);
     g.h = h, joint_shapes[m] = g;
   }
+  // A joint test of folded rows needs Omega in the folded row's group: after a split, each table keeps its own test.
+  std::vector<GroupSize> joint_u_shapes(L.joint && !split ? L.joint + 1 : 0);
+  x.joint_u.assign(joint_u_shapes.size(), TestSizes{});
+  for (u64 m = 1; m < joint_u_shapes.size(); m++) {
+    std::vector<const OracleShape *> members;
+    for (u64 i = 0; i < m; i++) members.insert(members.end(), {&S.fold.u, &S.omega});
+    lin_group_bits(members, k, h);
+    GroupSize g = shape_of(line_name("folded"), L.folded, k, true);
+    g.h = h, joint_u_shapes[m] = g;
+  }
 
   // ---- positions and random coordinates, all groups together ----
   // A row needs random coordinates for all positions at which it is opened; they raise its code's
@@ -170,7 +185,7 @@ inline LinSized lin_sized(const Setting &s, const LinLines &L, const TableSize &
   // are solved together, upward from 0.
   const Bound margin(Real::two_to(-(long)s.target - 30));  // allows for the other error terms of a round that draws positions; the plan's comparison has the last word
   bool folded_serves = false, omega_serves = false, own_serves = false;  // `group_holds` result of each group's last sizing
-  std::vector<bool> joint_serves(joint_shapes.size(), true);
+  std::vector<bool> joint_serves(joint_shapes.size(), true), joint_u_serves(joint_u_shapes.size(), true);
   // main_draws, mask_draws: the positions, over all tests, that the main and mask codes' random
   // coordinates must cover. rows: the claims that the test batches.
   auto size = [&](const GroupSize &shape, Scope scope, u64 main_draws, u64 mask_draws, u64 rows, TestSizes &t, bool &serves) {
@@ -196,8 +211,14 @@ inline LinSized lin_sized(const Setting &s, const LinLines &L, const TableSize &
     for (u64 m = 1; m < x.joint.size(); m++) c = std::max(c, x.joint[m].t);
     return c;
   };
+  // a: likewise the most positions of a test that reads the folded row and Omega in the shared chain.
+  auto most_folded = [&] {
+    u64 a = x.folded.t;
+    for (u64 m = 1; m < x.joint_u.size(); m++) a = std::max(a, x.joint_u[m].t);
+    return a;
+  };
   for (int turn = 0;; ++turn) {
-    const u64 a = x.folded.t, b = x.omega.t, c = most_own();
+    const u64 a = most_folded(), b = x.omega.t, c = most_own();
     const u64 omega_draws = (split ? b : a) + L.requests * c;
     if (!size(folded_shape, shared, split ? a : omega_draws, split ? a + b : a, I.answers + S.fold.columns + 1 + 2 * s.samples, x.folded, folded_serves)) return x;
     if (split && !size(omega_shape, shared, omega_draws, a + b, 1 + 2 * s.samples, x.omega, omega_serves)) return x;
@@ -207,18 +228,27 @@ inline LinSized lin_sized(const Setting &s, const LinLines &L, const TableSize &
       if (!size(joint_shapes[m], request, omega_draws, c, m * (2 + 3 * s.samples), x.joint[m], serves)) return x;
       joint_serves[m] = serves;
     }
-    if (x.folded.t == a && x.omega.t == b && most_own() == c) break;
+    for (u64 m = 1; m < x.joint_u.size(); m++) {
+      bool serves = false;
+      if (!size(joint_u_shapes[m], shared, omega_draws, a, m * (I.answers + S.fold.columns + 1 + 2 * s.samples), x.joint_u[m], serves)) return x;
+      joint_u_serves[m] = serves;
+    }
+    if (most_folded() == a && x.omega.t == b && most_own() == c) break;
     if (turn == 32) return why = "positions and random coordinates do not settle", x;
   }
   for (const auto &[t, serves] : {std::make_pair(&x.folded, folded_serves), std::make_pair(&x.omega, omega_serves), std::make_pair(&x.own, own_serves)})
     if ((split || t != &x.omega) && !serves) return why = t->group.name + ": no distance under its rule holds the group's rounds at the target", x;
   for (u64 m = 1; m < x.joint.size(); m++)
     if (!joint_serves[m]) return why = x.joint[m].group.name + ": no distance under its rule holds a joint test's rounds at the target", x;
+  for (u64 m = 1; m < x.joint_u.size(); m++)
+    if (!joint_u_serves[m]) return why = x.joint_u[m].group.name + ": no distance under its rule holds a joint test's rounds at the target", x;
   if (!solve_test(s, shared, L.folded, x.folded, why)) return x;
   if (split && !solve_test(s, shared, L.omega, x.omega, why)) return x;
   if (!solve_test(s, request, L.own, x.own, why)) return x;
   for (u64 m = 1; m < x.joint.size(); m++)
     if (!solve_test(s, request, L.own, x.joint[m], why)) return why = "a joint test of " + std::to_string(m) + " groups: " + why, x;
+  for (u64 m = 1; m < x.joint_u.size(); m++)
+    if (!solve_test(s, shared, L.folded, x.joint_u[m], why)) return why = "a joint test of " + std::to_string(m) + " folded rows: " + why, x;
 
   // ---- codes and stages ----
   S.test_u = iopp_stages(x.folded.stages, codes);
@@ -239,6 +269,13 @@ inline LinSized lin_sized(const Setting &s, const LinLines &L, const TableSize &
     if (first.code != S.test_own[0].code || first.mask_code != S.test_own[0].mask_code) return why = "a joint test's group has another code than a request's own group", x;
     if (const char *f = iopp_fault(codes, x.test_joint[m], s.samples)) return why = std::string("a joint test of LIN: ") + f, x;
   }
+  x.test_joint_u.assign(x.joint_u.size(), {});
+  for (u64 m = 1; m < x.joint_u.size(); m++) {
+    x.test_joint_u[m] = iopp_stages(x.joint_u[m].stages, codes);
+    const IoppStage &first = x.test_joint_u[m][0];
+    if (first.code != S.test_u[0].code || first.mask_code != S.test_u[0].mask_code) return why = "a joint test's group has another code than a table's folded row", x;
+    if (const char *f = iopp_fault(codes, x.test_joint_u[m], s.samples)) return why = std::string("a joint test of folded rows: ") + f, x;
+  }
   return x;
 }
 
@@ -246,17 +283,21 @@ inline LinSized lin_sized(const Setting &s, const LinLines &L, const TableSize &
 // blocks/iop/lin.h defines each prover message's oracle messages (lin_message_w() etc.).
 
 // joint_m: 0, or the number of own groups in the joint test that reads this request's W (LinSized::joint).
-inline LinSize lin_size_of(const Codes &codes, const LinSized &x, u64 joint_m = 0) {
+// joint_u_m: 0, or the number of tables in the shared chain's joint test of folded rows (LinSized::joint_u).
+inline LinSize lin_size_of(const Codes &codes, const LinSized &x, u64 joint_m = 0, u64 joint_u_m = 0) {
   const LinShape &S = x.S;
   // List sizes come from stages[0].g, from which plan_iopp() computes the test's round errors;
   // TestSizes::group is an equal copy.
   const GroupSize &around_omega = S.shared_split_needed() ? x.omega.stages[0].g : x.folded.stages[0].g;
   BLK_REQUIRE(joint_m < std::max<size_t>(x.joint.size(), 1), "lin_frame: no joint test of that many groups");
   const GroupSize &own = joint_m ? x.joint[joint_m].stages[0].g : x.own.stages[0].g;
+  BLK_REQUIRE(joint_u_m < std::max<size_t>(x.joint_u.size(), 1), "lin_frame: no joint test of that many folded rows");
+  const GroupSize &folded = joint_u_m ? x.joint_u[joint_u_m].stages[0].g : x.folded.stages[0].g;
   std::vector<GroupSize> omega_groups{x.own.stages[0].g};
   for (u64 m = 1; m < x.joint.size(); m++) omega_groups.push_back(x.joint[m].stages[0].g);  // Omega is in every chunk's joint test
+  for (u64 m = 1; m < x.joint_u.size(); m++) omega_groups.push_back(x.joint_u[m].stages[0].g);  // and in the shared chain's, whichever m
   const TestedIn omega_in(around_omega, omega_groups);
-  LinSize z{SampleSize{Send::cube(codes, S.w).bits, {own}}, SampleSize{Send::cube(codes, S.fold.u).bits, {x.folded.stages[0].g}},
+  LinSize z{SampleSize{Send::cube(codes, S.w).bits, {own}}, SampleSize{Send::cube(codes, S.fold.u).bits, {folded}},
             SampleSize{Send::cube(codes, S.omega).bits, omega_in}};
   z.instances = x.lines.requests, z.one_time = x.lines.one_time;
   z.k_lo = S.k_lo, z.rows_log = S.k_row();
@@ -296,6 +337,25 @@ inline void lin_plan_shared(Plan &p, const Codes &codes, const LinSized &x, cons
     lin_require_sized(codes, S.test_u, x.folded.stages);
     plan_iopp(p, "folded row and Omega", x.folded.stages, trees, S.fold.index.answers + nu + 1 + 2 * samples, S.masks_ahead ? 0 : 1, S.choice.masks_ride);
   }
+}
+// The shared chain of m tables (LinSized::joint_u), for each table in turn: its share, up to its
+// proximity test, which the tables take jointly (lin_plan_shared_joint()).
+inline void lin_plan_shared_fold(Plan &p, const Codes &codes, const LinSized &x, u64 m, const TreeSize &table_tree) {
+  BLK_REQUIRE(m >= 1 && m < x.joint_u.size() && !x.S.masks_ahead && !x.S.shared_split_needed(), "lin_frame: no joint test of that many folded rows");
+  const u64 nu = plan_lin_shared(p, "table", x.table, lin_size_of(codes, x, 0, m), table_tree);
+  if (!p.refused()) BLK_REQUIRE(nu == x.S.fold.columns, "lin_frame: the plan draws another number of columns");
+}
+// Then the one proximity test on the m tables' folded rows and Omegas.
+inline void lin_plan_shared_joint(Plan &p, const Codes &codes, const LinSized &x, u64 m) {
+  const LinShape &S = x.S;
+  BLK_REQUIRE(m >= 1 && m < x.joint_u.size() && !S.masks_ahead && !S.shared_split_needed(), "lin_frame: no joint test of that many folded rows");
+  std::vector<TreeSize> trees;
+  for (u64 i = 0; i < m; i++) {
+    for (const TreeSize &t : tree_sizes(codes, lin_message_u(S))) trees.push_back(t);
+    trees.push_back(tree_sizes(codes, lin_message_omega(S))[0]);
+  }
+  lin_require_sized(codes, x.test_joint_u[m], x.joint_u[m].stages);
+  plan_iopp(p, "a joint test of folded rows and Omegas", x.joint_u[m].stages, trees, m * (S.fold.index.answers + S.fold.columns + 1 + 2 * (u64)p.set.samples), 1, S.choice.masks_ride);
 }
 // On the request's second chain. input_trees: the trees that hold the request's mask message.
 inline void lin_plan_second(Plan &p, const Codes &codes, const LinSized &x, const std::vector<TreeSize> &input_trees) {
