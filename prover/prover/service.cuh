@@ -459,13 +459,20 @@ inline int Prover::end_the_batch(bool in_a_pass) {
     // Waits for the shared chain's thread; then runs each request's second chain, in slot order.
     if (int rc = fold_over()) return rc;
     lap(times.fold_finish);
+    double unparked_s = 0, second_s = 0, parked_s = 0;
     for (int j = 0; j < b.B; j++)
       if (b.slot[j].state != SlotState::Empty) {
+        const double s0 = epoch();
         session_unpark(b.slot[j].part); // a session's chunk: back from host memory, one at a time
+        const double s1 = epoch();
         at_hand->order->second(b.slot[j].part);
+        const double s2 = epoch();
         session_park(b.slot[j].part, true);
+        unparked_s += s1 - s0, second_s += s2 - s1, parked_s += epoch() - s2;
       }
     session_trim(); // the pool's memory, kept from slot to slot above, goes back to the driver once
+    if (args.measure && session_frame)
+      (void)closed_front.say_closed("measure: session close: the chunks' states back in %.3f s, their second chains %.3f s, their states freed in %.3f s\n", unparked_s, second_s, parked_s);
     CK(cudaDeviceSynchronize());
     // [own-test-engine-coins] Checks a sample of the shared and second chains' private randomness
     // before any byte of them leaves the process; finish_request() did so for the first chains.

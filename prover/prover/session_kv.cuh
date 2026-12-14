@@ -341,7 +341,9 @@ inline void Prover::session_park(RequestPart &r, bool again) {
     r.park_to[0] = m.tables, r.park_to[1] = m.trees;
   }
   const double t0 = epoch();
-  const size_t bytes = e.park(blk::EngineGpu::Mark{r.park_from[0], r.park_from[1]}, blk::EngineGpu::Mark{r.park_to[0], r.park_to[1]});
+  // Again, in the close after the chunk's second chain: nothing reads its state any more, so it is
+  // freed, not copied (`let_go` then drops its context).
+  const size_t bytes = e.park(blk::EngineGpu::Mark{r.park_from[0], r.park_from[1]}, blk::EngineGpu::Mark{r.park_to[0], r.park_to[1]}, !again);
   // After a first chain the next chunk's sub-proofs need the memory; in the close, the next slot's
   // unpark reuses the pool's memory, and session_trim() returns it once after the last slot.
   if (!again) e.release_work_space();
