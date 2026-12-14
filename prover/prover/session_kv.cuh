@@ -370,6 +370,11 @@ inline void Prover::session_kv_end() {
     if (!t->v.empty()) explicit_bzero(t->v.data(), t->v.size() * 2);
   }
   session_chunk = 0;
+  // The tables' CPU indexes hold their encoded rows (gigabytes a table at T = 1024): their wipe
+  // (~IndexCpu()) and their memory's return run on a thread of their own, not before the proofs'
+  // release. Nothing else reads them.
+  kv_freeing.join();
+  kv_freeing.thread = std::thread([gone = std::move(kv_tables)]() mutable { gone.clear(); });
   kv_tables.clear(), kv_names.clear();
   if (!session_file.empty()) explicit_bzero(session_file.data(), session_file.size());
   session_file.clear();

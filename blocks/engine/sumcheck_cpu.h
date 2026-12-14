@@ -8,6 +8,9 @@
 // nothing. Every variable must be summed over {0,1}, plainly or under equality weights: its
 // `Weight` (blocks/iop/hp.h) sums g(X) as (`moment[0]` - `moment[1]`) g(0) + `moment[1]` g(1).
 #pragma once
+#include <algorithm>
+#include <functional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -34,25 +37,47 @@ public:
     const size_t j = point_.size(), k = vars_.size();
     BLK_REQUIRE(j < k, "sum-check: no variable is left");
     const size_t rest = size_t(1) << (k - j - 1);
-    std::vector<K> values(vars_[j].d, K::zero()), point(point_), y(s_.shown), u(s_.kept);
-    point.resize(k, K::zero());
-    for (unsigned node = 0; node < vars_[j].d; node++) {
-      const K x = small_int<K>(node);
-      point[j] = x;
-      for (size_t b = 0; b < rest; b++) {
-        K weight = K::one();
-        for (size_t t = j + 1; t < k; t++) {
-          const bool one = (b >> (t - j - 1)) & 1;
-          point[t] = one ? K::one() : K::zero();
-          weight = weight * (one ? vars_[t].moment[1] : vars_[t].moment[0] - vars_[t].moment[1]);
-        }
-        for (size_t i = 0; i < maps_.size(); i++) {
-          const K lo = maps_[i][2 * b], hi = maps_[i][2 * b + 1], v = lo + x * (hi - lo);
-          (i < s_.shown ? y[i] : u[i - s_.shown]) = v;
-        }
-        values[node] = values[node] + weight * s_.at_values(point, y, u);
-      }
+    // wt[b]: the product, in order t = j + 1 .. k - 1, of the moments that bit t - j - 1 of b picks.
+    std::vector<K> wt(1, K::one());
+    wt.reserve(rest);
+    for (size_t t = j + 1; t < k; t++) {
+      const K f0 = vars_[t].moment[0] - vars_[t].moment[1], f1 = vars_[t].moment[1];
+      const size_t h = wt.size();
+      wt.resize(2 * h);
+      for (size_t c = 0; c < h; c++) wt[c + h] = wt[c] * f1, wt[c] = wt[c] * f0;
     }
+    const unsigned d = vars_[j].d;
+    auto part = [&](size_t from, size_t to, std::vector<K> &values) {
+      std::vector<K> point(point_), y(s_.shown), u(s_.kept);
+      point.resize(k, K::zero());
+      for (unsigned node = 0; node < d; node++) {
+        const K x = small_int<K>(node);
+        point[j] = x;
+        for (size_t b = from; b < to; b++) {
+          for (size_t t = j + 1; t < k; t++) point[t] = (b >> (t - j - 1)) & 1 ? K::one() : K::zero();
+          for (size_t i = 0; i < maps_.size(); i++) {
+            const K lo = maps_[i][2 * b], hi = maps_[i][2 * b + 1], v = lo + x * (hi - lo);
+            (i < s_.shown ? y[i] : u[i - s_.shown]) = v;
+          }
+          values[node] = values[node] + wt[b] * s_.at_values(point, y, u);
+        }
+      }
+    };
+    // A long round on up to 32 threads, each summing its own range of b; the sums are exact, so
+    // the order in which the parts are added changes nothing.
+    const size_t most = rest < 4096 ? 1 : std::max<size_t>(1, std::min<size_t>(32, std::thread::hardware_concurrency()));
+    const size_t per = (rest + most - 1) / most;
+    std::vector<std::vector<K>> parts((rest + per - 1) / per, std::vector<K>(d, K::zero()));
+    if (parts.size() == 1)
+      part(0, rest, parts[0]);
+    else {
+      std::vector<std::thread> threads;
+      for (size_t q = 0; q < parts.size(); q++) threads.emplace_back(part, q * per, std::min(rest, (q + 1) * per), std::ref(parts[q]));
+      for (std::thread &t : threads) t.join();
+    }
+    std::vector<K> values(d, K::zero());
+    for (const std::vector<K> &v : parts)
+      for (unsigned node = 0; node < d; node++) values[node] = values[node] + v[node];
     return poly_from_values_at_0_1_2<K>(std::move(values));
   }
   void bind(const K &g) override {

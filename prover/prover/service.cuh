@@ -580,16 +580,23 @@ inline int Prover::end_the_batch(bool in_a_pass) {
   // outcomes for the release.
   // A session's file holds the weight table's shared chain, which batch_end() frees with the order.
   std::vector<blk::u8> session_out;
+  const double e0 = epoch();
   if (session_frame && !session_file.empty() && times.cause == End::None) session_out = session_file_bytes(at_hand->order->shared());
+  const double e1 = epoch();
   if (int rc = batch_end()) return rc;
   if (!session_out.empty() && !spool.write_session_file(session_out)) {
     printf("the spool: %s\n", spool.why);
     stop(End::WriteFailed);
   }
+  const double e2 = epoch();
   if (session_frame) session_kv_end(); // before the engine goes, on which the KV shared chains ran
+  const double e3 = epoch();
   for (int j = 0; j < b.B; j++) clear_slot(b.slot[j]);
   b.coins.reset();          // after the order's object (batch_end()), which drew from them
   at_hand->engine.reset();  // after the slots' parts, which held tables and trees on it
+  if (args.measure && session_frame)
+    (void)closed_front.say_closed("measure: session end: its file %.3f s, the batch's end and the file's write %.3f s, the KV tables let go %.3f s, the slots and the engine %.3f s\n", e1 - e0,
+                                  e2 - e1, e3 - e2, epoch() - e3);
   // The opening has used the weights' GPU buffers. Their next loads are queued here or,
   // inside a batch pass, once every rider's walk has ended (the_riders_walk_ends()).
   if (args.stream_weights && !in_a_pass) weight_stream.restart();

@@ -579,6 +579,7 @@ struct Prover {
     blk::Writer bytes;
   };
   std::vector<std::unique_ptr<KvTable>> kv_tables;
+  JoinedThread kv_freeing; // wipes and frees a closed session's KV tables beside the next steps (session_kv_end())
   std::vector<blk::IndexName> kv_names;
   std::vector<blk::u8> session_file;
   int session_kv_table(Slot &s);   // the chunk's forward pass and its KV table, before its first chain

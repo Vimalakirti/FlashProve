@@ -8,6 +8,7 @@
 // reference for GPU implementations (compared in prover/hash_commitment/tests/hf_lin_side_test.cu).
 #pragma once
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -43,6 +44,19 @@ template <class Body> inline void index_cpu_pieces(u64 n, u64 align, Body body) 
   for (std::thread &t : threads) t.join();
 }
 
+// An allocator whose resize() leaves trivially constructible entries unset: IndexCpu writes every
+// entry of its rows itself, and the encoding threads, not one thread's zero fill, then touch the
+// codewords' pages first (gigabytes at T = 1024).
+template <class T> struct IndexCpuNoFill : std::allocator<T> {
+  template <class U> struct rebind {
+    using other = IndexCpuNoFill<U>;
+  };
+  IndexCpuNoFill() = default;
+  template <class U> IndexCpuNoFill(const IndexCpuNoFill<U> &) noexcept {}
+  template <class U> void construct(U *p) noexcept { ::new ((void *)p) U; }
+  template <class U, class... A> void construct(U *p, A &&...a) { ::new ((void *)p) U(std::forward<A>(a)...); }
+};
+
 class IndexCpu : public IndexHolder {
  public:
   // rows: s.rows() = 2^s.v rows of s.plain() entries over F. Draws from `coins`, in this order:
@@ -52,6 +66,12 @@ class IndexCpu : public IndexHolder {
       : shape_(s) {
     side_.push_back(encode_side(rows, coins));
     commit(coins, configuration);
+  }
+  // The rows' messages (the table's entries, pads), random tails and codewords are private.
+  ~IndexCpu() override {
+    for (Side &s : side_)
+      for (Row *v : {&s.message, &s.tail, &s.word})
+        if (!v->empty()) explicit_bzero(v->data(), v->size() * sizeof(F));
   }
 
   const IndexShape &shape() const override { return shape_; }
@@ -87,10 +107,16 @@ class IndexCpu : public IndexHolder {
     eq_table(gamma, shape_.v, w.data());
     message.assign(shape_.code.ell, E::zero());
     tail.assign(shape_.code.r, E::zero());
-    for (u64 r = 0; r < shape_.rows(); r++) {
-      for (size_t j = 0; j < shape_.code.ell; j++) message[j] += w[r] * s.message[r * shape_.code.ell + j];
-      for (size_t j = 0; j < shape_.code.r; j++) tail[j] += w[r] * s.tail[r * shape_.code.r + j];
-    }
+    // Entry by entry on up to 32 threads, each summing its own entries over the rows in order.
+    const size_t ell = shape_.code.ell, rr = shape_.code.r;
+    index_cpu_pieces(ell, 64, [&](u64 from, u64 to) {
+      for (u64 r = 0; r < shape_.rows(); r++)
+        for (u64 j = from; j < to; j++) message[j] += w[r] * s.message[r * ell + j];
+    });
+    index_cpu_pieces(rr, 64, [&](u64 from, u64 to) {
+      for (u64 r = 0; r < shape_.rows(); r++)
+        for (u64 j = from; j < to; j++) tail[j] += w[r] * s.tail[r * rr + j];
+    });
     if (blocks) block_sums(message, *blocks);
   }
 
@@ -104,12 +130,18 @@ class IndexCpu : public IndexHolder {
  private:
   IndexRecord record_at(std::vector<SampleSeed> seed) const {
     IndexRecord rec;
-    for (u64 r = 0; r < shape_.rows(); r++)
-      for (unsigned i = 0; i < shape_.answers; i++) rec.y.push_back(record_value(shape_, seed[i], i, &side_[0].message[r * shape_.code.ell]));
+    // Row by row on up to 32 threads; rec.y keeps the order row, then answer.
+    const unsigned A = shape_.answers;
+    rec.y.assign(shape_.rows() * A, E::zero());
+    index_cpu_pieces(shape_.rows(), 1, [&](u64 from, u64 to) {
+      for (u64 r = from; r < to; r++)
+        for (unsigned i = 0; i < A; i++) rec.y[r * A + i] = record_value(shape_, seed[i], i, &side_[0].message[r * shape_.code.ell]);
+    });
     return rec;
   }
+  using Row = std::vector<F, IndexCpuNoFill<F>>;
   struct Side {
-    std::vector<F> message, tail, word;  // row by row
+    Row message, tail, word;  // row by row; every entry is written in encode_side()
   };
   Side encode_side(const Table &rows, Coins &coins) const {
     const Code &c = shape_.code;

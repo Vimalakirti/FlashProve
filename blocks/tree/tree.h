@@ -17,6 +17,7 @@
 #pragma once
 #include <algorithm>
 #include <map>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -195,7 +196,20 @@ public:
     for (unsigned d = s_.log_n; d > 0; d--) {
       std::vector<Digest> &v = value_[d - 1];
       v.resize((size_t)1 << (d - 1));
-      for (size_t i = 0; i < v.size(); i++) v[i] = vertex(tag, value_[d][2 * i], value_[d][2 * i + 1]);
+      const std::vector<Digest> &below = value_[d];
+      auto level = [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; i++) v[i] = vertex(tag, below[2 * i], below[2 * i + 1]);
+      };
+      // A large level on up to 32 threads; each writes its own range, so the digests are the same.
+      const size_t most = std::max<size_t>(1, std::min<size_t>(32, std::thread::hardware_concurrency()));
+      if (v.size() < ((size_t)1 << 14) || most == 1) {
+        level(0, v.size());
+        continue;
+      }
+      const size_t per = (v.size() + most - 1) / most;
+      std::vector<std::thread> threads;
+      for (size_t from = 0; from < v.size(); from += per) threads.emplace_back(level, from, std::min(v.size(), from + per));
+      for (std::thread &t : threads) t.join();
     }
   }
 
