@@ -305,3 +305,126 @@ and so the verifier (they share blocks/frame/session_kv.h):
 
 Not shown here: generation and proving side by side. GAP 0 assumes that a chunk is generated no
 faster than the previous one is proved (2.7-3.5 s per 64 tokens for the first 16 chunks).
+
+## 8. Toward full size: larger chunks, the three changes of section 7, and 48 layers (2026-12-14)
+
+Same machine (one A100 80 GB at a time, of a host that others share), synthetic weights,
+`-memory lean`, replies of the integer model's own first choices so that every chunk meets the
+exact-match policy. Every proof below: `cp_verify` or `cp_verify -session` exit 0, `YES`. One run
+each; seconds. "Wait" is as in section 7: after the last token, to the proofs.
+
+### 8.1 The three changes of section 7, built
+
+- One claim per chunk on its prefix and KV-sized codes (11f30ada): a chunk's LIN first parts on
+  the tables it reads are one joint chain, not one each, and the KV tables' rows are folded in a
+  code of their own size (`kv-folded`), not in Omega's.
+- One test of all KV tables at the close (f4e7bc4e): one shared chain and one proximity test on
+  their folded rows. 4 layers, B = 8 / 32: the KV chains 1.0 -> 0.21 s and 3.04 -> 0.73 s.
+- And the close frees each chunk's state after its second chain instead of copying it back
+  (097fc364): 4 layers, B = 32, claims 6.42 -> 5.30 s.
+
+4 layers at Maverick's widths, 2,048 tokens as 32 chunks of 64: the wait went from 92.4 s
+(section 7) to 14.2 s (close 12.0 s; peak 73 GB). Tampering with a session file's byte, swapping
+two chunks or changing a chunk's byte: each refused, exit 1, `NO: session-refused`.
+
+### 8.2 Why chunks of 64 tokens lose at 16 layers, and chunks of 1024 do not
+
+A chunk's proof costs what the weights cost, almost whatever its token count: `main`'s wait at 16
+layers is flat from 64 to 1024 tokens. So 64-token chunks pay the weight cost once per 64 tokens.
+
+| 16 layers | tokens | wait | close | each chunk | peak |
+|---|---|---|---|---|---|
+| `main`, one request (lt 10) | 1024 | 26.18 | - | - | 62.3 GB |
+| `main`, one request (lt 11, 4 format checks relaxed, never committed) | 2048 | 28.80 | - | - | 76.0 GB |
+| `main`, lt 12 | 4096 | not admissible: a 5th relaxation (`NMINH_MAX` 28) and about 85 GB | | | |
+| branch, 16 chunks of 64 (j7) | 1024 | 31.29 | 18.66 | 12.1-12.9 | 80.6 GB |
+| branch, 3 chunks of 1024, `lP 11` (j7) | 3072 | 35.01 | 15.08 | 18.8-19.9 | 72.8 GB |
+| branch, 3 chunks of 1024 (j11, this section's CPU work) | 3072 | 24.52 | 12.61 | 11.9-12.9 | 72.8 GB |
+
+The kits for chunks of 1024 (`target_mav16_t10p11e1`) drop `exr 2`: at 1024 tokens nearly every
+expert is active, and the routed groups' tables ran out of GPU memory. How far a session goes is set
+by the attention lookups' keys (`forest-keys`, which grow with T 2^lI): with (lt, lP) = (10, 11) 3,072
+positions and (9, 12) 4,608; (10, 12) is refused there. The rotary table stops at 2^13 positions
+(`rotaryServed()` in verifier/src/vf_common.h), so (8, 13), 8,448 positions, is refused too: 4,608
+is the longest session that these formats admit, without changing the format.
+
+j7 -> j11, the KV tables' CPU work (commit cdf234d3): at T = 1024 a table is 256 x 131,072 entries,
+committed and read by IndexCpu on the CPU. A table's commit 6.8 -> 2.4 s, each table that the last
+chunk reads 1.3 -> 0.1 s of its first chain, the close's end 2.8 -> 0.3 s.
+
+So at 16 layers a session proves three times the tokens of `main`'s largest request with a shorter
+wait (24.5 s against 26.2 s at 1024 and 28.8 s at 2048 relaxed), and its peak does not grow with
+the chunks (72.8 GB at 2 and at 3 chunks).
+
+### 8.3 48 layers: Maverick's full size
+
+`target_full_t10p11`: the kit `target_full_f2` (48 layers, as `main` is timed at full size) with
+the session lines of 8.2. Committed by cp_commit (j10) in 3,514 s; commitment ID
+f399edeeff1e8bcefe8618237041c6e8b05e89d41f0bce2b68539fdc13485561. A session of 3 chunks of 1024
+tokens (j11):
+
+| | tokens | wait | close | each chunk | peak | proof bytes |
+|---|---|---|---|---|---|---|
+| branch, 48 layers | 3072 | 64.81 | 30.07 | 34.6-35.6 | 75.7 GB (behind each chunk 71.0-71.1) | 69.2 MB |
+
+The close: weight walk 20.48, fold_next 2.72, fold_finish 5.48, claims 0.49, the KV tables'
+shared chain(s) 0.23 for the 3 tables, the end 0.67. `cp_verify -session` exit 0, `YES`.
+
+`main` on the same GPU, its own kit `target_full_f2` committed by its own cp_commit (commitment ID
+a492b18f44cf5e27b1bad558959f2cd2f84159c4e2f3e5e829d44f4422a240db), one request of the first chunk's
+1024 tokens: wait 52.11 s (waves 17.73, weight walk 25.77, fold_finish 5.13), peak 65.1 GB, proof
+18.8 MB, `cp_verify` exit 0, `YES`. `main` cannot prove more than 1024 tokens at once under its
+format (8.2), so the session proves 3x the tokens for a wait 24 % longer.
+
+Where the 12.7 s go. The last chunk took 34.7 s: its KV pass about 9.1 s (by difference), its KV
+table's commit on the CPU 5.9 s (768 x 131,072), its proving pass 19.6 s (the sum of its stages;
+`main`'s waves: 17.7). The KV pass is a forward pass over all 48 layers that streams every weight
+from host memory a second time (the chunk copied 446.9 GB of weight buffers in 312 asks, `main`'s
+request 155; `main` waited 0.001 s for weights, the chunk's proving pass 6.5 s). The close is shorter than
+`main`'s (30.1 against 34.4 s: the walk's commits 07e29521 and b5dc4417).
+
+### 8.4 Chunks of 512: the longest session that the formats admit
+
+16 layers, `target_mav16_t9p12` (lt 9, lP 12; commitment ID
+ca3656218bf46d1ff1ec72092afa84c8d5b9fd4a99279261d6a00060209c1463), j11:
+
+| tokens | chunks | wait | close | each chunk | peak (behind each chunk) | bytes |
+|---|---|---|---|---|---|---|
+| 2048 | 4 | 23.18 | 12.66 | 10.0-11.0 | 69.8 GB (66.18 -> 66.31) | 35.8 MB |
+| 4608 | 9 | 25.00 | 13.88 | 10.1-11.2 | 70.0 GB (66.18 -> 66.44) | 80.0 MB |
+
+From 4 to 9 chunks the wait grows 1.8 s: the claims (0.55 -> 1.20 s), the chunks' second chains
+and the KV chains; the walk does not grow (7.27 -> 7.53 s). The memory behind each chunk grows
+27 MB per chunk.
+
+### 8.5 The estimate for H100, and what would shorten the wait further
+
+On the A100 at full size: `main` 52.1 s for 1024 tokens, the session 64.8 s for 3072 (up to 4608
+with chunks of 512), 1.24x. `main`'s published figure on an H100 is 58.8 s per request of 1024
+tokens (guide/performance.md: real weights, masking on, 1 per batch); not measured here, so no
+H100 number for the session is claimed. What should carry over: the close and the proving pass are
+`main`'s kinds of work and should scale as `main`'s; the KV pass is bound by the copy of the
+weights from host memory, which an H100 on PCIe 5 does at about twice an A100's rate; the KV commit
+is CPU work and does not scale with the GPU.
+
+What would shorten the wait, without and then with a change to the protocol:
+
+1. The KV table's commit on the GPU (about 5.9 s at full size on the A100). Same bytes, so no
+   change to the verifier: the prover's request tables are already committed on the GPU; the
+   codewords would then go to host memory (about 12 GB a table at 48 layers) for the close.
+   Overlapping the CPU commit with the proving pass does not help: the chunk's first chain binds
+   the KV table's name before its first group, and each group sends before the next starts.
+2. No separate KV pass (about 9.1 s). The tie binds the chunk's keys and values to its KV table at
+   points drawn inside each attention sub-proof, so the table must be committed before the
+   proving pass, and the KV pass computes it. With a tie at a fresh point drawn at the chunk's end
+   (after its witness and its KV table are both committed), the proving pass would fill the table
+   as it goes and the weights would be streamed once. A change to the attention sub-proofs, the
+   session's binding and the verifier, and to the soundness argument. Items 1 and 2 together: about
+   15 s at full size on the A100, more than the 12.7 s gap.
+3. The weight walk during generation does not help: it does not grow with the chunks (7.27 s at 4
+   chunks, 7.53 s at 9) and is bound by reading the weights; only a walk inside the last chunk's
+   proving pass, as its claims arise, would take it off the wait: again a change to the protocol.
+
+What this does not show: real weights (the policy's coverage, the router's spread), an H100's own
+numbers, generation side by side with proving (GAP 0), and the host memory that 48-layer KV tables
+take (~4 GB of codewords per table at 16 layers).
