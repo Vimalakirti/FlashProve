@@ -404,14 +404,25 @@ inline std::vector<blk::u8> Prover::session_file_bytes(const std::vector<blk::u8
 // (EngineGpu::park()): a session then holds one chunk's in GPU memory, not every chunk's until the
 // close. `again`: after its second chain, for what that chain left. The close brings them back,
 // chunk by chunk, before each second chain (session_unpark()).
-inline void Prover::session_park(RequestPart &r, bool again) {
+inline void Prover::session_park(RequestPart &r, bool again, bool may_keep) {
   if (!session_frame || !opening_of_the_batch || !opening_of_the_batch->engine) return;
   blk::EngineGpu &e = *opening_of_the_batch->engine;
-  if (!again) {
+  if (!again && !r.kept) {
     const blk::EngineGpu::Mark m = e.mark();
     r.park_to[0] = m.tables, r.park_to[1] = m.trees;
   }
   const double t0 = epoch();
+  // The session's last chunk (the batch has no slot after it, or `close` is already there): the
+  // close reads its state next and has room for it (the opening needs a fraction of the GPU memory
+  // lent to it), so it stays on the GPU, with no copy to host memory and back. If a chunk comes
+  // after all, it is parked then, before that chunk begins (may_keep false).
+  if (!again && may_keep && (r.chunk + 1 >= batch.B || spool.session_closes_at(r.chunk + 1))) {
+    e.release_work_space();
+    r.kept = true;
+    if (args.measure) (void)closed_front.say_closed("measure: session chunk %d: the last; its proof's state stays on the GPU\n", r.chunk);
+    return;
+  }
+  r.kept = false;
   // Again, in the close after the chunk's second chain: nothing reads its state any more, so it is
   // freed, not copied (`let_go` then drops its context).
   const size_t bytes = e.park(blk::EngineGpu::Mark{r.park_from[0], r.park_from[1]}, blk::EngineGpu::Mark{r.park_to[0], r.park_to[1]}, !again);
@@ -437,16 +448,21 @@ inline void Prover::session_kv_end() {
     t->making.join();
     if (t->P || (!kv_tables.empty() && kv_tables[0]->P && blk::kv_one_shared_chain(session_frame->kv())))
       blk::lin_release(t->P ? *t->P : *kv_tables[0]->P, t->shared);
-    t->M.wipe();
-    if (!t->kx.empty()) explicit_bzero(t->kx.data(), t->kx.size() * 2);
-    if (!t->v.empty()) explicit_bzero(t->v.data(), t->v.size() * 2);
   }
   session_chunk = 0;
-  // The tables' CPU indexes hold their encoded rows (gigabytes a table at T = 1024): their wipe
-  // (~IndexCpu()) and their memory's return run on a thread of their own, not before the proofs'
-  // release. Nothing else reads them.
+  // The tables' hidden values (M, the keys and values) and CPU indexes, which hold their encoded rows
+  // (gigabytes a table at T = 1024): their wipe (~IndexCpu() and below) and their memory's return
+  // run on a thread of their own, not before the proofs' release. Nothing else reads them; what is
+  // on the engine was let go above, before the engine goes.
   kv_freeing.join();
-  kv_freeing.thread = std::thread([gone = std::move(kv_tables)]() mutable { gone.clear(); });
+  kv_freeing.thread = std::thread([gone = std::move(kv_tables)]() mutable {
+    for (auto &t : gone) {
+      t->M.wipe();
+      if (!t->kx.empty()) explicit_bzero(t->kx.data(), t->kx.size() * 2);
+      if (!t->v.empty()) explicit_bzero(t->v.data(), t->v.size() * 2);
+    }
+    gone.clear();
+  });
   kv_tables.clear(), kv_names.clear();
   if (!session_file.empty()) explicit_bzero(session_file.data(), session_file.size());
   session_file.clear();

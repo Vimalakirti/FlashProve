@@ -600,7 +600,7 @@ struct Prover {
   void session_binds(BatchBinds &binds, const blk::IndexName *table);
   void session_member_kv(Slot &s); // the ties' rows on the chunk's KV table: chain_member_and_seal()
   void session_kv_end();
-  void session_park(RequestPart &r, bool again = false);
+  void session_park(RequestPart &r, bool again = false, bool may_keep = true);
   void session_unpark(RequestPart &r);
   void session_trim();             // after the close's second chains: the engine's work space and pool back to the driver
   std::vector<AFront::TieHost> tie_hosts; // per layer group: its attention sub-proof's tie, for the chunk's end

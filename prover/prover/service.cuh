@@ -152,6 +152,9 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
       for (int e = j; e < batch.B; e++) batch.slot[e].coins.reset(); // slots without a chunk
       break;
     }
+    // A chunk after one that kept its state on the GPU as the last (session_park()): that state goes
+    // to host memory now, before this chunk needs the memory.
+    if (j > 0 && batch.slot[j - 1].part.kept) session_park(batch.slot[j - 1].part, false, false);
     s.state = SlotState::Live;
     snprintf(s.id, sizeof s.id, "%d", j);
     const double arrived = epoch();

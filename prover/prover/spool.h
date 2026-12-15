@@ -1138,6 +1138,14 @@ public:
       usleep((useconds_t)poll_ms * 1000);
     }
   }
+  // Whether read_chunk(j) would now return 0: `close` is there and <j>.req is not. A session's chunk
+  // asks before its state goes to host memory (session_park(), session_kv.cuh): the last one keeps it.
+  bool session_closes_at(int j) const {
+    struct stat is;
+    const std::string name = std::to_string(j) + ".req";
+    if (!fstatat(in, name.c_str(), &is, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) return false;
+    return !fstatat(in, "close", &is, AT_SYMLINK_NOFOLLOW);
+  }
 private:
   static constexpr const char *ENDS[4] = {".y", ".tag", ".proof", ".failed"}; // of a response's files in out/
   bool is_answered(const std::string &id) const {

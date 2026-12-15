@@ -335,7 +335,10 @@ Omega = M eq(psi*, .) LIN's vector at the shared point (blocks/iop/lin.h).
 - Latency after the last token: the last chunk's first chain plus the close (two walks, the second
   chains, the KV proximity tests), independent of the reply's length.
 - Memory: bounded by the chunk, plus the kept KV messages (host memory) and each chunk's LIN state
-  until the close.
+  until the close. That state waits in host memory between the chunk's first chain and the close
+  (`session_park()`), except the last chunk's: a chunk in the batch's last slot, or one that ends
+  when `close` is already in the -in folder, keeps it on the GPU, where the close reads it next. If
+  a chunk comes after all, the kept state goes to host memory before that chunk begins.
 
 ## 4. What this costs in guarantees
 

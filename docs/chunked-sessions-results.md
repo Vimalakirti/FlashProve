@@ -483,3 +483,85 @@ prefix attention on earlier chunks, its claims on the KV tables, the move of its
 memory), and the close's 6.3 s over `main`'s (fold_next 2.6, claims 1.1, the KV chain 0.9, the end
 0.9). Not shown: real weights, an H100, generation side by side with proving.
 
+
+### 8.7 The close against `main`'s, the last chunk's state, and the experts a chunk touches (2026-12-14)
+
+Asked: a session close shorter than `main`'s comparable part (all that follows its waves), and
+per-chunk work that follows the experts a chunk activates. Synthetic weights, one A100, 48 layers,
+3 x 1024 tokens.
+
+Where the close's time goes, from timers in a development build (not committed):
+
+| step | seconds | in `main` too |
+|---|---|---|
+| weight walk 1 (u and omega) | 10.1 | yes |
+| the masks' part of u | 1.5 | yes |
+| u into the engine, sent; the positions | 1.0 | yes |
+| weight walk 2 (the drawn columns) | 11.1 | yes |
+| the masks' share of the drawn columns | 3.5 | yes |
+| u again, the opening written, the proximity tests | 1.3 | yes |
+| the KV tables' shared chains (36 tables) | 0.86-1.6 | no |
+| the chunks' states back from host memory, their second chains (KV parts 0.4) | 0.27 + 0.6 | the weight part |
+| the end (session file, KV tables let go) | 0.4-0.9 | 0.28 |
+
+So the session's close is `main`'s weight opening plus 2 to 3 s of KV work. Tried and dropped:
+
+- The KV shared chains beside weight walk 1, on a thread of their own, with the batch's engine and
+  generator lent by the opening's thread (it uses neither during a walk). Beside the walk they took
+  10.8-13.3 s instead of 0.9-1.6 s, and the walk's end waited 0.8-2.5 s for them: no gain, and
+  fold_next grew by as much. One read of a table's entries from the GPU waited 8.6 s, until the
+  walk's queued work had run. Raising CUDA_DEVICE_MAX_CONNECTIONS to 32, to test a false
+  serialization in the GPU's queues, made `cp_prove` hang at the first chunk.
+- The masks' work queued on the GPU right before each walk, so that it would run during the walk:
+  the 3.5 s after walk 2 were gone, but walk 2 took 15.0 s instead of 11.0 s. The walks keep the
+  GPU busy, not only the copies from host memory.
+- The masks made once ahead: R x nm = 2048 x 44,040,191 field elements, 721 GB.
+
+Kept:
+
+- The KV tables' wipe and the return of their memory run on a thread of their own, after the
+  proofs' release: "the KV tables let go" 0.3-0.5 s, now 0.005 s.
+- The last chunk keeps its proof's state on the GPU (design 3.4): a chunk in the batch's last slot,
+  or one that ends when `close` is already there. Its copy to host memory at the chunk's end
+  (0.3-0.6 s, inside the wait) and the copy back at the close go.
+
+Measured on one A100, one run after another on GPU 1 (16 layers, load average 9 to 11) and on
+GPU 2 (48 layers; load average 92 at the first run's start, 9 at the last's end: other users'
+jobs), synthetic weights; j15 is the code of 8.6, j21 this one:
+
+| | 16 layers, 3 x 1024 | 16 layers, 9 x 512 | 48 layers, 3 x 1024 | `main`, 48 layers, 1024 |
+|---|---|---|---|---|
+| j15 (8.6, quiet machine) | 21.53 s | 23.41 s | 54.75 s | 47.06 s |
+| j21, this batch | 20.15 s | 22.26 s | 55.99 s | |
+| j15, this batch | | | 57.47 s | |
+| `main`, this batch | | | | 52.71 s |
+
+Each run: `cp_prove` exit 0, `cp_verify -session` (or `cp_verify`) exit 0, `YES`. 48 layers in
+this batch: the j21 close 32.46 s (j15 34.65 s), `main`'s part after its waves 32.13 s (waves
+20.58 s). The close is level with `main`'s within this run's noise, not below it. The last chunk's
+state stayed on the GPU ("the last; its proof's state stays on the GPU"); the KV tables were let go
+in 0.005 s (j15 0.280 s). On the 9 x 512 session, tampered copies are refused: a byte of chunk 1's
+file or of the session file, chunks 0 and 1 swapped (`NO: session-refused`), the last chunk's reply
+changed (`NO: reply-differs`), another commitment ID (`NO: model-statement`).
+
+What would make the close shorter than `main`'s: faster kernels for the walks or the masks, which
+`main` would get as well, or changes to the protocol: one fold point for all KV tables, drawn after
+all their names, so that their folds and openings run side by side (about 1 s); the chunks' KV
+claims in a chain of their own, run during the weight walks (about 0.4 s).
+
+The experts a chunk touches. With top-1 routing over 128 experts, and routing uniform, a chunk of T
+tokens touches on average 128 (1 - (127/128)^T) experts of a MoE layer:
+
+| T | 32 | 64 | 128 | 256 | 512 | 1024 |
+|---|---|---|---|---|---|---|
+| experts touched | 28.4 | 50.5 | 81.1 | 110.8 | 125.7 | 128.0 |
+
+At chunks of 1024 tokens every expert of every MoE layer is touched, so sparsity saves nothing per
+chunk. The work by which a chunk exceeds `main`'s single pass is elsewhere: region R, the prefix
+attention, is sized to the session's capacity 2^lP in every chunk, so chunk 0, with no prefix,
+pays attention 6.1 s and frame 8.5 s against `main`'s 3.4 and 6.2 s. Sizing region R to a chunk's
+own prefix would speed the early chunks (throughput while the reply is generated), not the last
+one, which attends over all earlier keys. Sparsity could shorten the wait through a small last
+chunk (64 to 128 tokens: 50 to 81 experts touched, the others not brought, as `exr 2` does). That
+needs chunks of mixed sizes: each chunk's T in the session's statement, and the sub-proofs set up
+for two values of T. A change to the formats, the prover's set-up and the verifier; not built.
