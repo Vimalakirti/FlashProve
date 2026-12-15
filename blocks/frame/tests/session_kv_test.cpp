@@ -32,11 +32,17 @@ static const u64 KV_CLAIMS = 2;
 static u64 PREFIX = KV_CLAIMS;
 // JOINT: a chunk tests its claims on all the tables that it reads in one joint test (a third run).
 static bool JOINT = false;
+// GROUPS: the tables that each chunk commits; IN_CHAIN: their names ride in the chunk's first chain,
+// table g in the plain scalars of link NAME_LINKS[g] (KvMatrix::names_in_chain), not in its head.
+static u64 GROUPS = 1;
+static bool IN_CHAIN = false;
+static const std::vector<size_t> NAME_LINKS = {0, 1};
 static KvShapes toy_kv(const std::vector<std::string> &, const Parameters &) {
   KvShapes k;
   k.joint = JOINT;
-  k.m = KvMatrix{6, 8, KV_CLAIMS, PREFIX};
-  k.after_links = [](Plan &p, unsigned chunk) { plan_scalars(p, "the targets of the rows on keys and values", "stand-in", (PREFIX ? chunk + 1 : 1) * KV_CLAIMS); };
+  k.m = KvMatrix{6, 8, KV_CLAIMS, PREFIX, GROUPS, IN_CHAIN};
+  if (IN_CHAIN) k.name_links.assign(NAME_LINKS.begin(), NAME_LINKS.begin() + GROUPS);
+  k.after_links = [](Plan &p, unsigned chunk) { plan_scalars(p, "the targets of the rows on keys and values", "stand-in", (PREFIX ? chunk + 1 : 1) * GROUPS * KV_CLAIMS); };
   return k;
 }
 
@@ -51,9 +57,9 @@ struct Session {
   std::vector<u8> session_file;
 };
 
-// lie: if not negative, chunk 2 reads KV table `lie` as if one entry of its matrix were other than
-// committed: its claims and their batching (BATT) agree with that matrix, so only the table's test
-// at the close can refuse them.
+// lie: if not negative, chunk 2 reads KV table `lie` (the session's number: chunk t's table g is
+// t GROUPS + g) as if one entry of its matrix were other than committed: its claims and their
+// batching (BATT) agree with that matrix, so only the table's test at the close can refuse them.
 static Session prove_session(const SessionConfigured &c, IndexHolder &index, const IndexName &table, const LinMatrix &M, u32 entry, const std::vector<std::vector<u8>> &requests,
                              const std::vector<E> &replies, u64 coin_seed, int lie = -1) {
   const Configured &w = c.base();
@@ -76,22 +82,33 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
   std::vector<LinMatrix> KM;
   std::vector<std::unique_ptr<IndexCpu>> KT;
   std::vector<IndexName> names;
-  std::vector<std::unique_ptr<LinBegun>> kv_begun(J);
+  const KvMatrix &m = c.kv().m;
+  const u64 G = kv_groups(m), NT = J * G;
+  std::vector<std::unique_ptr<LinBegun>> kv_begun(NT);
   std::vector<std::unique_ptr<LinBinding>> kv_binding;
+  std::vector<std::vector<IndexName>> own_names(J);
   LinBinding binding(w.fixed().binding, w.fixed().configuration, coins);
   std::unique_ptr<LinBegun> begun;
   if (!lin_begin(index, S, begun)) return {};
   const Summand<E> summand = toy_summand();
-  for (unsigned k = 0; k < J; k++) {
-    KM.push_back(lin_matrix(K, coin_seed * 17 + k));
-    KT.emplace_back(new IndexCpu(K.fold.index, lin_table_rows(K, KM[k]), coins, w.fixed().configuration));
-    const IndexKey key = KT[k]->key();
+  // Table u: made and named; with IN_CHAIN its name's scalars are returned for a link's plain ones.
+  auto make_table = [&](u64 u) {
+    KM.push_back(lin_matrix(K, coin_seed * 17 + u));
+    KT.emplace_back(new IndexCpu(K.fold.index, lin_table_rows(K, KM[u]), coins, w.fixed().configuration));
+    const IndexKey key = KT[u]->key();
     names.push_back(IndexName{key.commitment(), key.rec});
-    BLK_REQUIRE(lin_begin(*KT[k], K, kv_begun[k]), "a KV table bears no test");
+    BLK_REQUIRE(lin_begin(*KT[u], K, kv_begun[u]), "a KV table bears no test");
     kv_binding.emplace_back(new LinBinding(kv_binding_shape(c), w.fixed().configuration, coins));
+    return key;
+  };
+  for (unsigned k = 0; k < J; k++) {
     Chunk &r = ch[k];
     write_head(r.head_and_name, TAG_CHUNK, entry);
-    write_kv_name(r.head_and_name, key.root, key.rec);
+    if (!IN_CHAIN)
+      for (u64 g = 0; g < G; g++) {
+        const IndexKey key = make_table(k * G + g);
+        write_kv_name(r.head_and_name, key.root, key.rec);
+      }
     r.b.reset(new Binder(LABEL_CHUNK_FIRST_CHAIN, c.chunk(k).first));
     r.x = bind_chunk(*r.b, c, k, table, entry, requests[k], requests[k], names, nullptr);
     r.ch.reset(new ProverRounds(*r.b, toy_random_bytes(coin_seed + 100 + k), r.first));
@@ -118,7 +135,14 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
       if (l == 0)
         for (const OracleNotice &n : shape.at_start) at_start.push_back(lin_draft(P, n.shape, false, n.leaf_class, {}));
       std::vector<E> plain;
-      if (shape.link[l].plain) plain.push_back(replies[k]);
+      if (w.fixed().shape.link[l].plain) plain.push_back(replies[k]);
+      for (u64 g = 0; IN_CHAIN && g < G; g++)
+        if (NAME_LINKS[g] == l) {  // table g is made now, after the links before this one
+          const IndexKey key = make_table(k * G + g);
+          own_names[k].push_back(names.back());
+          const std::vector<E> v = kv_name_to_scalars(key.root, key.rec);
+          plain.insert(plain.end(), v.begin(), v.end());
+        }
       const std::vector<OracleId> ids = frame.first({engine.put(own), engine.put(product)}, std::move(at_start), Table(), plain);
       const SegmentPlaces at = segments_places(frame, ids);
       std::vector<E> zeta(vars);
@@ -152,33 +176,33 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
       r.ch->send(row.target);
       rows.push_back(std::move(row));
     }
-    const unsigned t0 = kv_first_read(c.kv().m, k);
-    std::vector<std::vector<TensorRow>> kv_rows(k + 1);
+    const u64 u0 = kv_first_table(m, k), u1 = kv_end_table(m, k);
+    std::vector<std::vector<TensorRow>> kv_rows(u1);
     std::vector<LinMatrix> read(KM.begin(), KM.end());  // the matrices as chunk k reads them
-    if (k == 2 && lie >= 0) read[lie].a[0] += F::one();
-    for (unsigned t = t0; t <= k; t++)
-      for (u64 j = 0; j < KV_CLAIMS; j++) {
-        TensorRow row = member_row_form(K, seed_of(requests[k]) + 31 * t, 1, j);
+    if (k == 2 && lie >= 0) read[(size_t)lie].a[0] += F::one();
+    for (u64 u = u0; u < u1; u++)
+      for (u64 j = 0; j < kv_claims_on_table(m, u, k); j++) {
+        TensorRow row = member_row_form(K, seed_of(requests[k]) + 31 * u, 1, j);
         LinClaim f;
         f.g = row.g;
-        const std::vector<E> wj = lin_w(K, f, read[t]);
-        MaskSlot slot = P.st.masks(starts[1 + t - t0]).take();
+        const std::vector<E> wj = lin_w(K, f, read[u]);
+        MaskSlot slot = P.st.masks(starts[1 + u - u0]).take();
         row.target = mle_eval(wj.data(), wj.size(), row.psi.data(), K.k_col()) + P.mask_value(slot);
         row.masks.push_back({std::move(slot), E::one()});
         r.ch->send(row.target);
-        kv_rows[t].push_back(std::move(row));
+        kv_rows[u].push_back(std::move(row));
       }
     HeavyCpu heavy(S, M);
     r.lin = member_first_prove(P, r.x.r.lin, starts[0], std::move(rows), heavy);
-    for (unsigned t = t0; t <= k; t++) {
-      HeavyCpu kv_heavy(K, read[t]);
-      const GroupId into = kv_joint(c.kv(), k) && t > t0 ? r.kv_lin[0].own : NONE_ID;
-      r.kv_lin.push_back(member_first_prove(P, r.x.kv[t - t0], starts[1 + t - t0], std::move(kv_rows[t]), kv_heavy, into));
+    for (u64 u = u0; u < u1; u++) {
+      HeavyCpu kv_heavy(K, read[u]);
+      const GroupId into = kv_joint(c.kv(), k) && u > u0 ? r.kv_lin[0].own : NONE_ID;
+      r.kv_lin.push_back(member_first_prove(P, r.x.kv[u - u0], starts[1 + u - u0], std::move(kv_rows[u]), kv_heavy, into));
     }
     BLK_REQUIRE(r.ch->seal(R_SEAL, r.seal), "a prover's channel does not refuse");
     r.ch->finish_inside_a_file();
     binding.put(k, r.seal.digest());
-    for (unsigned t = t0; t <= k; t++) kv_binding[t]->put(k, r.seal.digest());
+    for (u64 u = u0; u < u1; u++) kv_binding[u]->put(k, r.seal.digest());
   }
   // The close: the weight table's shared chain, then each KV table's.
   Writer shared_bytes;
@@ -203,20 +227,20 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     LinShared shared;
     Sealed seal;
   };
-  std::vector<KvShared> ks(J);
+  std::vector<KvShared> ks(NT);
   // With the joint tests: one shared chain for all tables (ks[0] holds it), one test of their folded rows.
   const bool one_chain = kv_one_shared_chain(c.kv());
   if (one_chain) {
     KvShared &q = ks[0];
     std::vector<LinBindingRoot> roots;
-    for (unsigned t = 0; t < J; t++) roots.push_back(kv_binding[t]->root());
+    for (u64 t = 0; t < NT; t++) roots.push_back(kv_binding[t]->root());
     Public<std::vector<IoppStage>> test;
-    q.b.reset(new Binder(LABEL_KV_SHARED_CHAIN, c.kv_shared_of(J)));
-    const std::vector<LinPublic> xs = bind_kv_shared_all(*q.b, c, std::vector<IndexName>(names.begin(), names.begin() + J), roots, test);
+    q.b.reset(new Binder(LABEL_KV_SHARED_CHAIN, c.kv_shared_of(NT)));
+    const std::vector<LinPublic> xs = bind_kv_shared_all(*q.b, c, std::vector<IndexName>(names.begin(), names.begin() + NT), roots, test);
     q.chn.reset(new ProverRounds(*q.b, Digest{}, sfile));
     q.P.reset(new ProverContext(xs[0].codes, *q.chn, engine, coins));
     std::vector<LinShared *> all;
-    for (unsigned t = 0; t < J; t++) {
+    for (u64 t = 0; t < NT; t++) {
       lin_shared_prove(*q.P, xs[t], TableTest::ONE_TIME, *KT[t], std::move(kv_begun[t]), ks[t].shared, t ? ks[0].shared.group_u : NONE_ID);
       all.push_back(&ks[t].shared);
     }
@@ -224,7 +248,7 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     BLK_REQUIRE(q.chn->seal(R_SEAL, q.seal), "a prover's channel does not refuse");
     q.chn->finish_inside_a_file();
   }
-  for (unsigned t = 0; t < J && !one_chain; t++) {
+  for (u64 t = 0; t < NT && !one_chain; t++) {
     KvShared &q = ks[t];
     q.b.reset(new Binder(LABEL_KV_SHARED_CHAIN, c.kv_shared()));
     const LinPublic x = bind_kv_shared(*q.b, c, names[t], kv_binding[t]->root());
@@ -238,26 +262,26 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
   out.session_file = sfile.bytes();
   for (unsigned k = 0; k < J; k++) {
     Chunk &r = ch[k];
-    const unsigned t0 = kv_first_read(c.kv().m, k);
+    const u64 u0 = kv_first_table(m, k), u1 = kv_end_table(m, k);
     std::vector<Sealed> kv_seals;
     if (one_chain)
       kv_seals.push_back(ks[0].seal);
     else
-      for (unsigned t = t0; t <= k; t++) kv_seals.push_back(ks[t].seal);
+      for (u64 u = u0; u < u1; u++) kv_seals.push_back(ks[u].seal);
     Binder b(LABEL_CHUNK_SECOND_CHAIN, c.chunk(k).second);
-    bind_chunk_second(b, c, r.seal, shared_seal, kv_seals);
+    bind_chunk_second(b, c, r.seal, shared_seal, kv_seals, k, &r.x.kv, own_names[k]);
     ProverRounds chn(b, toy_random_bytes(coin_seed + 200 + k), r.second);
     ProverContext P = lin_go_on(std::move(*r.P), chn);
     const LinSecond second = lin_second_prove(P, r.x.r.lin, r.lin, shared_P, shared);
     lin_second_tests_prove(P, r.x.r.lin, r.lin, second);
     const u64 jm = kv_joint(c.kv(), k);
     std::vector<LinFirst *> firsts;
-    for (unsigned t = t0; t <= k; t++) {
-      const LinSecond s2 = lin_second_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], *ks[one_chain ? 0 : t].P, ks[t].shared);
+    for (u64 u = u0; u < u1; u++) {
+      const LinSecond s2 = lin_second_prove(P, r.x.kv[u - u0], r.kv_lin[u - u0], *ks[one_chain ? 0 : u].P, ks[u].shared);
       if (jm)
-        firsts.push_back(&r.kv_lin[t - t0]);
+        firsts.push_back(&r.kv_lin[u - u0]);
       else
-        lin_second_tests_prove(P, r.x.kv[t - t0], r.kv_lin[t - t0], s2);
+        lin_second_tests_prove(P, r.x.kv[u - u0], r.kv_lin[u - u0], s2);
     }
     if (jm) lin_joint_tests_prove(P, c.kv().lin.test_joint[jm], c.kv().lin.S.choice, firsts);
     chn.finish();
@@ -265,13 +289,13 @@ static Session prove_session(const SessionConfigured &c, IndexHolder &index, con
     Writer place, file;
     binding.write_path(place, k);
     Writer kv_places;
-    for (unsigned t = t0; t <= k; t++) kv_binding[t]->write_path(kv_places, k);
+    for (u64 u = u0; u < u1; u++) kv_binding[u]->write_path(kv_places, k);
     for (const std::vector<u8> &part : {r.head_and_name.bytes(), r.first.bytes(), place.bytes(), kv_places.bytes(), r.second.bytes()})
       file.put_bytes(part.data(), part.size());
     out.files.push_back(file.bytes());
   }
   lin_release(shared_P, shared);
-  for (unsigned t = 0; t < J; t++) lin_release(*ks[one_chain ? 0 : t].P, ks[t].shared);
+  for (u64 t = 0; t < NT; t++) lin_release(*ks[one_chain ? 0 : t].P, ks[t].shared);
   return out;
 }
 
@@ -283,10 +307,25 @@ static bool toy_kv_links(VerifierContext &V, const ChunkPublic &cx, unsigned k, 
   const ReqShape &shape = ch.get(x.shape);
   const unsigned vars = V.st.codes().base[shape.code].log_ell() - 1;
   const Summand<E> summand = toy_summand();
+  const u64 G = ch.get(cx.kv_groups);
+  const bool in_chain = ch.get(cx.kv_names_in_chain) != 0;
+  out.kv_own_names.assign(in_chain ? G : 0, {});
   for (size_t l = 0; l < shape.link.size(); l++) {
     std::vector<OracleId> ids;
     if (!frame.first(ids)) return false;
-    if (shape.link[l].plain) out.reply = frame.plain()[0], out.replied = true;
+    // The link's own plain scalar (the reply), if any, then the names of the tables that it names.
+    size_t at_plain = 0;
+    u64 named = 0;
+    for (u64 g = 0; in_chain && g < G; g++) named += NAME_LINKS[g] == l;
+    const IndexShape &kvi = ch.get(cx.kv_shape).fold.index;
+    const size_t name_len = 8 + kvi.rows() * kvi.answers;
+    if (frame.plain().size() < named * name_len) return false;
+    if (frame.plain().size() > named * name_len) out.reply = frame.plain()[0], out.replied = true, at_plain = 1;
+    for (u64 g = 0; in_chain && g < G; g++)
+      if (NAME_LINKS[g] == l) {
+        out.kv_own_names[g].assign(frame.plain().begin() + at_plain, frame.plain().begin() + at_plain + name_len);
+        at_plain += name_len;
+      }
     const SegmentPlaces at = segments_places(frame, ids);
     std::vector<E> zeta(vars);
     {
@@ -310,15 +349,15 @@ static bool toy_kv_links(VerifierContext &V, const ChunkPublic &cx, unsigned k, 
     out.pending.push_back(std::move(row));
   }
   const LinShape &K = ch.get(cx.kv_shape);
-  const unsigned t0 = ch.get(cx.kv_prefix_claims) ? 0 : k;
-  out.kv_pending.resize(k + 1 - t0);
-  for (unsigned t = t0; t <= k; t++) {
-    out.kv_masks.push_back(frame.at_start()[1 + t - t0]);
-    for (u64 j = 0; j < (t == k ? ch.get(cx.kv_claims) : ch.get(cx.kv_prefix_claims)); j++) {
-      TensorRow row = member_row_form(K, seed + 31 * t, 1, j);
+  const u64 u0 = ch.get(cx.kv_prefix_claims) ? 0 : (u64)k * G, u1 = (u64)(k + 1) * G;
+  out.kv_pending.resize(u1 - u0);
+  for (u64 u = u0; u < u1; u++) {
+    out.kv_masks.push_back(frame.at_start()[1 + u - u0]);
+    for (u64 j = 0; j < (u / G == k ? ch.get(cx.kv_claims) : ch.get(cx.kv_prefix_claims)); j++) {
+      TensorRow row = member_row_form(K, seed + 31 * u, 1, j);
       if (!ch.recv(row.target)) return false;
-      row.masks.push_back({V.st.masks(out.kv_masks[t - t0]).take(), E::one()});
-      out.kv_pending[t - t0].push_back(std::move(row));
+      row.masks.push_back({V.st.masks(out.kv_masks[u - u0]).take(), E::one()});
+      out.kv_pending[u - u0].push_back(std::move(row));
     }
   }
   return true;
@@ -350,7 +389,7 @@ static int own_only() {
   int bad = 0;
   CHECK(check_session(c, tested, 3, in, s.session_file, toy_kv_links, nullptr, why, &bad) != ProofVerdict::NO, "own tables only: an honest session is refused");
   if (why) std::printf("why: %s (chunk %d)\n", why, bad);
-  const Session l = prove_session(c, index, table, M, 3, requests, replies, 61, 2);
+  const Session l = prove_session(c, index, table, M, 3, requests, replies, 61, (int)(2 * GROUPS + GROUPS - 1));
   std::vector<ChunkInput> in2;
   for (size_t i = 0; i < 3; i++) in2.push_back(ChunkInput{requests[i], requests[i], replies[i], &l.files[i]});
   CHECK(check_session(c, tested, 3, in2, l.session_file, toy_kv_links, nullptr, why, &bad) == ProofVerdict::NO && bad == 2, "own tables only: a false value on the own table is accepted");
@@ -365,7 +404,16 @@ int main() {
   // Again with one joint test per chunk (KvShapes::joint): the same checks.
   JOINT = true;
   std::printf("with a joint test per chunk:\n");
-  return run_all();
+  if (run_all()) return 1;
+  // Two tables per chunk, named in the head; then named inside the first chain, one in each of its
+  // first two links (KvMatrix::groups, names_in_chain).
+  GROUPS = 2;
+  std::printf("with two tables per chunk:\n");
+  if (own_only() || run_all()) return 1;
+  IN_CHAIN = true;
+  std::printf("with two tables per chunk, named in the first chain:\n");
+  if (own_only() || run_all()) return 1;
+  return 0;
 }
 
 static int run_all() {
@@ -399,7 +447,7 @@ static int run_all() {
   CHECK(verdict(inputs(s, {0, 1, 2}), s.session_file) != ProofVerdict::NO, "an honest session is refused");
   if (why) std::printf("why: %s (chunk %d)\n", why, bad);
   // A false value on an earlier chunk's table, and on the chunk's own.
-  for (int lie : {0, 2}) {
+  for (int lie : {0, (int)(2 * GROUPS + GROUPS - 1)}) {
     const Session l = prove_session(c, index, table, M, entry, requests, replies, 51, lie);
     CHECK(verdict(inputs(l, {0, 1, 2}), l.session_file) == ProofVerdict::NO && bad == 2, "values that are not in a table of keys and values are accepted");
     std::printf("chunk 2 reads values not in KV table %d: refused at chunk %d: %s\n", lie, bad, why ? why : "");

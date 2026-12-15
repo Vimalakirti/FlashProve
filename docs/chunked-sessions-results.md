@@ -409,6 +409,8 @@ is CPU work and does not scale with the GPU.
 
 What would shorten the wait, without and then with a change to the protocol:
 
+(Items 1 and 2 are done, in another form than item 2 proposes: 8.6.)
+
 1. The KV table's commit on the GPU (about 5.9 s at full size on the A100). Same bytes, so no
    change to the verifier: the prover's request tables are already committed on the GPU; the
    codewords would then go to host memory (about 12 GB a table at 48 layers) for the close.
@@ -428,3 +430,56 @@ What would shorten the wait, without and then with a change to the protocol:
 What this does not show: real weights (the policy's coverage, the router's spread), an H100's own
 numbers, generation side by side with proving (GAP 0), and the host memory that 48-layer KV tables
 take (~4 GB of codewords per table at 16 layers).
+
+### 8.6 No KV pass: a KV table per layer group, named inside the chunk's first chain
+
+Items 1 and 2 of 8.5. Item 2 proposed a tie at a fresh point drawn at the chunk's end. The same end,
+one forward pass and the KV commit off the critical path, comes with a smaller change to the
+protocol: each chunk commits one KV table per layer group g, right after group g's forward pass in
+its proving pass, and sends the table's name (root and record) as plain scalars of attention
+sub-proof A_g, before A_g's first message (design 3.3.2). The tie's math is unchanged: its point is
+still drawn inside A_g, after the name. The separate KV pass and the chunk head's names are gone.
+The commit runs on a thread beside layer sub-proof G_g. The GPU hashes the tree's leaves
+(prover/engine/encode.cuh), the host draws messages, tails and salts as IndexCpu does, in the same
+order, and after the name it encodes the codewords that only the close's openings read
+(IndexCpu::encode_words(); blocks/iop/tests/lin_test.cpp checks that a table made so has
+IndexCpu's root, record and openings under the same coins). The C++ verifier was changed to match
+(vf_segments.inc: one claim row per table, the names read from A_g's plain scalars).
+
+Measured on one A100, GPU 2, one run after another on a quiet machine (load average 3 to 23),
+synthetic weights; j11 is the code of 8.1 to 8.5, j15 this change:
+
+| | 16 layers, 3 x 1024 | 16 layers, 9 x 512 | 48 layers, 3 x 1024 | `main`, 48 layers, 1024 |
+|---|---|---|---|---|
+| j11: one table per chunk, KV pass, CPU commit | 24.54 s | 26.58 s | 69.50 s | |
+| j15: a table per group, named in A_g | 21.53 s | 23.41 s | 54.75 s | 47.06 s |
+
+Each run: `cp_prove` exit 0 and `cp_verify -session` (or `cp_verify` for `main`) exit 0, `YES`.
+
+48 layers, j15: the chunks 25.97 / 24.26 / 23.29 s (j11: 39.56 / 43.72 / 39.01); close 31.42 s (weight
+walk 20.28, fold_next 2.57, fold_finish 5.54, claims 1.14, the KV tables' shared chain 0.93, the end
+0.92); peak 75.7 GB; proof bytes 108.8 MB (j11: 69.3 MB). Each of the 36 tables was named
+0.17-0.37 s after its group's forward pass; A_g never waited for a name (0.000 s for every table
+of the three sessions). `main` on the same GPU just after: waves 19.07, weight walk 20.08, fold_finish 4.96;
+peak 65.1 GB; proof 18.8 MB. So the session proves 3x the tokens (4.5x with chunks of 512) for a wait
+16 % longer than `main`'s for 1024 tokens; with j11 it was 48 % longer.
+
+What a table per group costs. The close grows with the number of claims, NGr B (B + 1) / 2, not
+B (B + 1) / 2, and with the number of tables, NGr B. At 16 layers, 9 x 512: claims 1.92 s (j11 1.47;
+the chunks' second chains 1.30 against 0.97 s), the KV shared chain 1.18 s for 36 tables (j11
+0.34 s for 9), proof bytes 118.5 MB (80.0 MB). The faster chunks more than pay for this in all three
+sessions above. A session with many more chunks would pay more at its close.
+
+Variants measured and dropped (same sessions, under the load of 8.3's runs or this one's):
+- The commit on the CPU beside G_g (j12): each table took 0.6 s against G_g's 0.4 s, so A_g waited
+  2.3 s in all on the last chunk at 48 layers.
+- The codewords copied from the GPU to host memory after the name (j13): 1 GB per table, beside the
+  proving pass; each 16-layer chunk took 2.7 s longer.
+- No codewords on the host, the openings made again on the GPU at the close (j14): the KV shared
+  chain took 0.96 s instead of 0.31 s at 16 layers (67 MB of messages copied back per table).
+
+What would shorten the wait further, at 48 layers: the last chunk's 4.2 s over `main`'s waves (its
+prefix attention on earlier chunks, its claims on the KV tables, the move of its state to host
+memory), and the close's 6.3 s over `main`'s (fold_next 2.6, claims 1.1, the KV chain 0.9, the end
+0.9). Not shown: real weights, an H100, generation side by side with proving.
+

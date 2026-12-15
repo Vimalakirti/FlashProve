@@ -209,9 +209,13 @@ static blk::KvMatrix kvMatH;
 // 2^lP / T + 1 chunks. chunkPlanH(k) sets every attention sub-proof's counts for chunk k (chunkH).
 static unsigned kvMostH = 1, chunkH = 0;
 static std::function<void(unsigned)> chunkPlanH;
+// A chunk's KV table g is named in the plain scalars of segment A_g (kvNameLinksH[g], its place in
+// the chain), behind that segment's own, which are none.
+static std::vector<size_t> kvNameLinksH;
 static blk::KvShapes kvOfH(const std::vector<std::string> &, const blk::Parameters &) {
   blk::KvShapes k;
   k.m = kvMatH;
+  k.name_links = kvNameLinksH;
   k.most_chunks = kvMostH;
   k.before_chunk = [](unsigned c) {
     if (chunkPlanH) chunkPlanH(c);
@@ -2248,7 +2252,9 @@ static int runStage(const StageInputs &in) {
   std::function<int()> planEndH; // the last output of a -plan call and its exit status
   if (SESSION) {
     if (!LP) refuse("session-needs-lP");
-    kvMatH = blk::KvMatrix{2 * h.L * h.Gk, (unsigned)(lt + ldh), NGr, NGr};
+    // One KV table per chunk and layer group g: rows (x Lam + lam) Gk + hk; A_g leaves one claim on
+    // its own chunk's table g (its tie) and one on each earlier chunk's table g (its merge).
+    kvMatH = blk::KvMatrix{2 * Lam * h.Gk, (unsigned)(lt + ldh), 1, 1, NGr, true};
     kvMostH = (unsigned)(((u64)1 << LP) / T + 1);
     chunkPlanH = [&](unsigned c) {
       chunkH = c;

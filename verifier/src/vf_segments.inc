@@ -74,6 +74,7 @@ auto buildLinksH = [&]() -> bool {
     }
     b.fv = false;
     b.rounds = &AH2[g].rounds;
+    if (SESSION) kvNameLinksH.push_back(linksH.size());
     linksH.push_back(b);
   }
   {
@@ -298,12 +299,13 @@ auto pendingRowH = [&](blk::VerifierContext &V, blk::OracleId indexMasks, const 
 };
 /* The pending row that attention sub-proof g leaves on its chunk's KV table (cp_verify.cpp, kvMatH):
    its tie's merge (vf_attention_check.h, step 7b) says fv' = fv + beta c with
-     fv = sum_{x, lam, hk} rho_(x Lam + lam) eq(pt, rm) eq(zg, hk) KV[(x L + g Lam + lam) Gk + hk](rm),
+     fv = sum_{x, lam, hk} rho_(x Lam + lam) eq(pt, rm) eq(zg, hk) KV_g[(x Lam + lam) Gk + hk](rm),
    pt = (zi; zc) the tie's point on the columns, rm the merge's (both the highest column bit first).
    c: the next entry of the chunk's index-mask message for KV claims (`m`). */
 /* The pending row that attention sub-proof g leaves on an earlier chunk's KV table t (milestone
    5c-2): its merge of step 7b says fv' = fv + beta c with
-     fv = sum_{n, lam, hk} rho_(n Lam + lam) eq(col_n, rm) eq(hk_n, hk) KV_t[(x_n L + g Lam + lam) Gk + hk](rm). */
+     fv = sum_{n, lam, hk} rho_(n Lam + lam) eq(col_n, rm) eq(hk_n, hk) KV_(t,g)[(x_n Lam + lam) Gk + hk](rm),
+   KV_g, KV_(t,g): the chunk's, chunk t's table of layer group g, which holds that group's layers only. */
 auto prefixPendingH = [&](blk::VerifierContext &V, blk::OracleId m, u64 g, u64 t, const blk::LinShape &S) {
   const AttentionSubProof &X = AH2[g];
   const int kc = (int)kvMatH.k_col;
@@ -325,7 +327,7 @@ auto prefixPendingH = [&](blk::VerifierContext &V, blk::OracleId m, u64 g, u64 t
   for (u64 x = 0; x < 2; x++) {
     auto values = std::make_shared<vector<blk::E>>(Lam * Gk);
     for (size_t i = 0; i < Lam * Gk; i++) (*values)[i] = toBlkE(vals[x][i]);
-    std::vector<blk::Tensor> part = blk::member_weights_on_rows(S, (x * h.L + g * Lam) * Gk, std::move(values));
+    std::vector<blk::Tensor> part = blk::member_weights_on_rows(S, x * Lam * Gk, std::move(values));
     gs.insert(gs.end(), part.begin(), part.end());
   }
   std::vector<blk::E> psi(kc);
@@ -345,7 +347,7 @@ auto tiePendingH = [&](blk::VerifierContext &V, blk::OracleId m, u64 g, const bl
     auto values = std::make_shared<vector<blk::E>>(Lam * Gk);
     for (u64 lam = 0; lam < Lam; lam++)
       for (u64 hk = 0; hk < Gk; hk++) (*values)[lam * Gk + hk] = toBlkE(X.tieRho[x * Lam + lam] * f * eg[hk]);
-    std::vector<blk::Tensor> part = blk::member_weights_on_rows(S, (x * h.L + g * Lam) * Gk, std::move(values));
+    std::vector<blk::Tensor> part = blk::member_weights_on_rows(S, x * Lam * Gk, std::move(values));
     gs.insert(gs.end(), part.begin(), part.end());
   }
   std::vector<blk::E> psi(kc);
@@ -356,6 +358,8 @@ auto tiePendingH = [&](blk::VerifierContext &V, blk::OracleId m, u64 g, const bl
  * function ends the process on a fault (`refuse`). Returns false if the frame's `first` or `finish`
  * failed. */
 double linksEndH = 0; // when `runLinksH` finished, for a printed timing
+u64 kvNameScalarsH = 0; // a session's chunk: the plain scalars that name a KV table (runChunkLinksH sets it)
+vector<vector<blk::E>> kvOwnNamesH; // and those that its A_g segments received, by g
 vector<blk::OracleId> atStartH; // the first chain's index-mask messages, as runLinksH found them
 auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::LinksResult &out) -> bool {
   if (!namingDone) refuse("internal-naming-first"); // set once format and commitment are identified
@@ -367,9 +371,8 @@ auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::
     if (!check.first()) return false;
     const double sFirst = now() - tFirst;
     if (!l) {
-      // A session's chunk has one more for the claims on its KV table.
-      // A session's chunk k: one for each of the KV tables 0 .. k that it reads.
-      if (check.frame().at_start().size() != (SESSION ? 2u + chunkH : 1u)) refuse("plan-link");
+      // A session's chunk k: one more for each of the KV tables that it reads, (k + 1) NGr.
+      if (check.frame().at_start().size() != (SESSION ? 1u + (chunkH + 1) * NGr : 1u)) refuse("plan-link");
       atStartH = check.frame().at_start();
       out.index_masks = check.frame().at_start()[0];
       // The index-mask message needs a free entry per pending claim and those that batching them
@@ -378,8 +381,11 @@ auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::
       for (auto &Y : linksH) rows += Y.fv;
       if (V.st.masks(out.index_masks).left() < rows + (rows > 1 ? blk::batt_masks(V.ch.get(x.lin.shape).k_col()) : 0)) refuse("plan-mask-row");
     }
-    if (X.kind != 0 && check.frame().plain().size() != (X.kind == 2 ? 1u : 0u)) refuse("plan-head"); // G_g: runForkHidG2
+    // A session's A_g: its plain scalars name the chunk's KV table g (blk::kv_name_scalars()).
+    const size_t kvName = SESSION && X.kind == 1 ? (size_t)kvNameScalarsH : 0;
+    if (X.kind != 0 && check.frame().plain().size() != (X.kind == 2 ? 1u : kvName)) refuse("plan-head"); // G_g: runForkHidG2
     if (X.kind == 2) out.reply = check.frame().plain()[0], out.replied = true;
+    if (kvName) kvOwnNamesH[X.g] = check.frame().plain();
     LinkCtx C;
     C.check = &check;
     C.V = &V;
@@ -418,23 +424,32 @@ auto runLinksH = [&](blk::VerifierContext &V, const blk::RequestPublic &x, blk::
   if (!quiet) printf("seconds: the links' last proximity test (the frame's finish()) %.3f\n", linksEndH - tFinish);
   return finished;
 };
-// For blk::check_session: a chunk's segments as runLinksH checks them, then its claims on its KV table.
+// For blk::check_session: a chunk's segments as runLinksH checks them, then its claims on its KV tables
+// and the names of its own, as its A_g segments received them.
 // loadChunkH (cp_verify.cpp) sets the statement of chunk k first.
 std::function<void(unsigned)> loadChunkH;
 auto runChunkLinksH = [&](blk::VerifierContext &V, const blk::ChunkPublic &cx, unsigned k, blk::KvLinksResult &out) -> bool {
   if (!loadChunkH) refuse("internal-session-order");
   loadChunkH(k);
   for (auto &c : forkRan) c = 0;
+  const blk::LinShape &S = V.ch.get(cx.kv_shape);
+  kvNameScalarsH = 8 + S.fold.index.rows() * S.fold.index.answers; // blk::kv_name_scalars()
+  kvOwnNamesH.assign(NGr, {});
   if (!runLinksH(V, cx.r, out)) return false;
   for (u64 g = 0; g < 2 * NGr + 1; g++)
     if (!forkRan[g]) refuse("internal-fork-not-finished");
-  if (atStartH.size() != 2 + (size_t)k) refuse("plan-link");
+  // Chunk k reads chunk t's table g, the session's table t NGr + g, for t <= k: its at_start message
+  // 1 + t NGr + g holds the masks of A_g's one claim on it.
+  const size_t nt = ((size_t)k + 1) * NGr;
+  if (atStartH.size() != 1 + nt) refuse("plan-link");
   out.kv_masks.assign(atStartH.begin() + 1, atStartH.end());
   out.kv_pending.clear();
-  out.kv_pending.resize((size_t)k + 1);
-  const blk::LinShape &S = V.ch.get(cx.kv_shape);
+  out.kv_pending.resize(nt);
   for (u64 t = 0; t <= k; t++)
-    for (u64 g = 0; g < NGr; g++)
-      out.kv_pending[t].push_back(t < k ? prefixPendingH(V, atStartH[1 + t], g, t, S) : tiePendingH(V, atStartH[1 + t], g, S));
+    for (u64 g = 0; g < NGr; g++) {
+      const size_t u = (size_t)(t * NGr + g);
+      out.kv_pending[u].push_back(t < k ? prefixPendingH(V, atStartH[1 + u], g, t, S) : tiePendingH(V, atStartH[1 + u], g, S));
+    }
+  out.kv_own_names = kvOwnNamesH;
   return true;
 };

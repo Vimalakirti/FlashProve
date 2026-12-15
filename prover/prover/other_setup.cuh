@@ -92,6 +92,9 @@ inline int Prover::setup_attention_forks() {
     CK(cudaMalloc(&pfVt, 2 * n));
     CK(cudaMemset(pfK, 0, n * 2));
     CK(cudaMemset(pfV, 0, n * 2));
+    // A layer group's keys and values, as its KV table takes them after its forward pass (session_kv_group).
+    CK(cudaMalloc(&kvK, (size_t)Lam * NT * dkv * 2));
+    CK(cudaMalloc(&kvV, (size_t)Lam * NT * dkv * 2));
   }
   {
     CK(cudaMalloc(&Aq, (size_t)Lam * NT * dq * 2));

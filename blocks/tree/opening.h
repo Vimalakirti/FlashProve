@@ -240,6 +240,16 @@ public:
     tree_.reset(new Tree(s_.tree(), std::move(leaves_)));
     return tree_->root();
   }
+  // The leaves hashed elsewhere (a GPU): finish() with leaves[x] for every position x, each as
+  // set_leaf() would hash x's column under salts(). No leaf may have been set. Returns the root.
+  Digest finish_with(std::vector<Digest> leaves) {
+    BLK_REQUIRE(!tree_, "oracle tree: finished twice");
+    BLK_REQUIRE(leaves.size() == leaves_.size() && std::find(set_.begin(), set_.end(), true) == set_.end(), "oracle tree: not one leaf for each position, or leaves set already");
+    tree_.reset(new Tree(s_.tree(), std::move(leaves)));
+    return tree_->root();
+  }
+  // The leaves' salts, salt_bytes for each position, position by position, as drawn.
+  const u8 *salts() const { return salt_.data(); }
   const OracleTreeShape &shape() const { return s_; }
 
   // fetch(u64 x, std::vector<F> &column) must give the column set at x: only its size is checked.

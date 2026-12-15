@@ -222,9 +222,10 @@ one of 11.3.
 
 ### 3.3.2 The chunk's own KV table and the tie (protocol, milestone 5b)
 
-- **KV table k (chunk k's).** A matrix of 2 L G rows and 2^(lt + ldh) columns. Row (x, l, hk) =
-  (x L + l) G + hk: x = 0 for the keys after RoPE (kx, as qa holds them), x = 1 for the values v;
-  l the layer (l = g Lam + lam in layer group g); hk the key-value head. Column (i, ch) = i 2^ldh + ch:
+- **KV table (k, g) (chunk k's, layer group g's).** One table for each layer group (KvMatrix::groups
+  = NGr), the session's table k NGr + g. A matrix of 2 Lam G rows and 2^(lt + ldh) columns. Row
+  (x, lam, hk) = (x Lam + lam) G + hk: x = 0 for the keys after RoPE (kx, as qa holds them), x = 1 for
+  the values v; lam the layer within the group (layer g Lam + lam); hk the key-value head. Column (i, ch) = i 2^ldh + ch:
   i the chunk's position (0 .. T - 1, absolute position p0 + i), ch the channel (dh = 2^ldh). An entry
   is the value as an integer (the limbs combined: c0 + 256 c1), in F. The table is a committed
   table (`Index`) with the weight table's rate (`kv_sized`, blocks/frame/session_kv.h). Its random
@@ -238,16 +239,30 @@ one of 11.3.
   TIE_(x, lam) = sum over hk of eq(zgW, hk) X_(x, lam, hk)(ziW, zcW), X = kx or v. Claims (in the claim
   list after claim 9, before the smallness test): TIE_(x, lam) = OG(zgW; XL(qTie; X; lam, hk; zcW)),
   with a new `qa` table qTie = lng(zcW, EQ(ziW)) of `U3`, the last of `qa`'s tables.
-- **Merge onto table k.** A merge as `wsForkMerge` (lk = lt + ldh rounds) of the 2 Lam values TIE,
-  coefficients rho (one challenge's powers), column point (ziW | zcW) for every value. Its end value
-  is sent as fv + beta c, c the next entry of KV table k's index-mask message. The pending row on
-  table k: Gamma(x, g Lam + lam, hk) = rho_(x, lam) eq((ziW | zcW), rm) eq(zgW, hk), 0 on the other
-  rows; psi = rm; target fv + beta c. So every attention segment leaves one row on its chunk's
-  table, NGr rows per chunk; a session's last row count is `claims` = NGr (KvMatrix::claims).
-- **What this proves.** The LIN test on table k at the close holds the merged value to the table, so
-  table k's entries agree with the chunk's own kx and v (in qa) at a random point per group, which by
-  Schwartz-Zippel fixes the whole table (all layers of all groups, both kinds), up to the soundness
-  of the merges and of LIN. Later chunks (p0 > 0, milestone 5c-2) read table k through claims on it.
+- **When the table is named.** Table (k, g) is committed during chunk k's proving pass, right after
+  group g's forward pass, beside layer segment G_g (the GPU hashes its leaves). Its name (root and
+  record, `kv_name_scalars` = 8 + rows answers scalars) is sent as plain scalars of attention segment
+  A_g, after A_g's own plain scalars (none) and before A_g's first message (KvMatrix::names_in_chain,
+  KvShapes::name_links). So the name is fixed before every challenge of A_g, among them the tie's
+  point, as it was when the table was named in the chunk's head; the record's seeds follow from the
+  name alone, and the claims' gamma are drawn only at the close. The chunk's head no longer names
+  tables, and no second forward pass is needed to fill them before the first chain.
+- **Merge onto table (k, g).** A merge as `wsForkMerge` (lk = lt + ldh rounds) of the 2 Lam values
+  TIE, coefficients rho (one challenge's powers), column point (ziW | zcW) for every value. Its end
+  value is sent as fv + beta c, c the first entry of table (k, g)'s index-mask message (the chunk's
+  at_start message 1 + k NGr + g). The pending row on table (k, g): Gamma(x, lam, hk) = rho_(x, lam)
+  eq((ziW | zcW), rm) eq(zgW, hk); psi = rm; target fv + beta c. So every attention segment leaves one
+  row on its chunk's own table of its group (`claims` = 1, KvMatrix::claims) and, in a later chunk,
+  one row on each earlier chunk's table of its group (`prefix_claims` = 1).
+- **What this proves.** The LIN test on table (k, g) at the close holds the merged value to the
+  table, so its entries agree with the chunk's own kx and v (in qa) of group g at a random point,
+  which by Schwartz-Zippel fixes the whole table (all layers of the group, both kinds), up to the
+  soundness of the merges and of LIN. Later chunks (p0 > 0, milestone 5c-2) read table (k, g)
+  through claims on it.
+- **Cost of a table per group.** The close's work grows with the claims, NGr B (B + 1) / 2 for B
+  chunks rather than B (B + 1) / 2 with one table per chunk, and with the tables, NGr B: each adds a
+  fold and an opening to the KV tables' one shared chain (about 1 MB at full size) and a claim to a
+  chunk's second chain. docs/chunked-sessions-results.md, 8.6, has the measured trade.
 - **Files.** A chunk's file and the session's file as `session_kv.h` gives them. `cp_prove -session`
   writes chunk k's proof file (tag `CPCK`) to `out/<k>.proof` and the session's file to `out/session`
   at the close; `cp_verify -session CONFIG IVK <dir> J` reads `<k>.req`, `<k>.y` and `<k>.chunk` (the

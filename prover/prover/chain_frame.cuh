@@ -84,11 +84,13 @@ inline blk::Shapes Prover::chain_shapes(const std::vector<std::string> &files, c
 // The KV matrix of a session's chunk (prover/prover/session_kv.cuh), for configure_session(), which
 // takes a plain function. Set by chain_make() before that call.
 static blk::KvMatrix session_kv_matrix;
+static std::vector<size_t> session_name_links; // the link that names each of a chunk's KV tables (attention sub-proof g's)
 static unsigned session_most_chunks = 0;
 static std::function<void(unsigned)> session_planning_chunk; // switches the attention sub-proofs to chunk k's
 static blk::KvShapes session_kv_of(const std::vector<std::string> &, const blk::Parameters &) {
   blk::KvShapes k;
   k.m = session_kv_matrix;
+  k.name_links = session_name_links;
   k.most_chunks = session_most_chunks;
   k.before_chunk = [](unsigned c) {
     if (session_planning_chunk) session_planning_chunk(c);
@@ -171,9 +173,15 @@ inline int Prover::chain_make() {
       printf("policy: the line lP needs -session: the attention sub-proofs tie their keys and values to a session's KV tables\n");
       return 2;
     }
-    // Each attention sub-proof leaves one row on its chunk's table (its tie) and one on each earlier
-    // chunk's table (its merge of step 7b, milestone 5c-2).
-    session_kv_matrix = blk::KvMatrix{(blk::u64)2 * NGr * Lam * Gk, (unsigned)(lt + ldh), (blk::u64)NGr, (blk::u64)NGr};
+    // A chunk commits one KV table per layer group g, rows (x Lam + lam) Gk + hk, as soon as the
+    // group's forward pass has run, and names it in the plain scalars of its attention sub-proof A_g
+    // (blocks/frame/session_kv.h, KvMatrix::names_in_chain): so the keys and values come from the
+    // proof's own forward pass, and the table is named before every challenge of A_g, its tie's
+    // included. A_g leaves one row on the chunk's table g (its tie) and one on each earlier chunk's
+    // table g (its merge of step 7b, milestone 5c-2).
+    session_kv_matrix = blk::KvMatrix{(blk::u64)2 * Lam * Gk, (unsigned)(lt + ldh), 1, 1, (blk::u64)NGr, true};
+    session_name_links.clear();
+    for (int g = 0; g < NGr; g++) session_name_links.push_back((size_t)chain.attention(g));
     session_most_chunks = (unsigned)AGv.size();
     session_planning_chunk = [this](unsigned c) { session_use_chunk((int)c, true); };
     chain_shapes_from = this;
@@ -192,14 +200,17 @@ inline int Prover::chain_make() {
     // Every chunk's first chain has the shape of chunk 0's (a chunk reads its own KV table only).
     chain.fixed.codes = session_frame->kv().codes;
     chain.fixed.shape.at_start = session_frame->chunk(0).shape.at_start;
+    for (size_t l = 0; l < chain.fixed.shape.link.size(); l++) chain.fixed.shape.link[l].plain = session_frame->chunk(0).shape.link[l].plain;
+    // KV mask entries: attention sub-proof g's on chunk t's table g, the session's table t NGr + g,
+    // which is the chunk's (t NGr + g)-th table read (its at_start message 1 + t NGr + g).
     for (AForkHid *o : AO) {
-      o->A.tieMaskEntry = [this](T *where) { // the chunk's own table: its at_start message 1 + session_chunk
+      o->A.tieMaskEntry = [this](T *where) {
         chain.hold_the_attempt("kv_mask_entry()");
-        chain.request->kv_mask_entry((size_t)session_chunk, where);
+        chain.request->kv_mask_entry((size_t)session_chunk * NGr + (size_t)session_group, where);
       };
       o->A.pfMaskEntry = [this](int t, T *where) {
         chain.hold_the_attempt("kv_mask_entry()");
-        chain.request->kv_mask_entry((size_t)t, where);
+        chain.request->kv_mask_entry((size_t)t * NGr + (size_t)session_group, where);
       };
     }
     // The mask row must hold the last chunk's attention sub-proofs' slots, the most.
@@ -286,8 +297,8 @@ inline void Prover::chain_begin_request() {
   blk::RequestPublic x;
   if (session_frame) {
     const unsigned k = (unsigned)g_slot_entered->part.chunk;
-    if (g_slot_entered->part.chunk < 0 || k >= kv_names.size()) {
-      printf("internal error: the chain: a session's chunk starts without its KV table\n");
+    if (g_slot_entered->part.chunk < 0 || kv_names.size() != (size_t)k * NGr) {
+      printf("internal error: the chain: a session's chunk starts without the names of the KV tables before it\n");
       exit(4);
     }
     binder.reset(new blk::Binder(blk::LABEL_CHUNK_FIRST_CHAIN, session_frame->chunk(k).first));

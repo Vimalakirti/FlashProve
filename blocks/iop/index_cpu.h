@@ -9,6 +9,7 @@
 #pragma once
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -67,6 +68,27 @@ class IndexCpu : public IndexHolder {
     side_.push_back(encode_side(rows, coins));
     commit(coins, configuration);
   }
+  // The same table with its tree's leaves made elsewhere (a GPU), and its codewords later, by
+  // encode_words(), which must be called before the first open(). The coins are drawn as by the
+  // constructor above, in the same order. leaves(message, tail, salts, out) is handed the rows'
+  // messages (pads included) and random tails, row by row, and the tree's salts, salt_bytes for each
+  // position; it must write out[x] for each of the n positions x as OracleTree::set_leaf() hashes
+  // the column of the codewords at x.
+  using Leaves = std::function<void(const F *message, const F *tail, const u8 *salts, Digest *out)>;
+  IndexCpu(const IndexShape &s, const Table &rows, Coins &coins, const Digest &configuration, const Leaves &leaves) : shape_(s) {
+    side_.push_back(draw_side(rows, coins));
+    tree_.reset(new OracleTree(index_tree(shape_, configuration), coins));
+    std::vector<Digest> out(shape_.code.n());
+    leaves(side_[0].message.data(), side_[0].tail.data(), tree_->salts(), out.data());
+    root_ = tree_->finish_with(std::move(out));
+  }
+  // After the second constructor: the codewords, on up to 32 threads (index_cpu_pieces()).
+  void encode_words() {
+    Side &s = side_[0];
+    if (!s.word.empty()) return;
+    s.word.resize(shape_.rows() * shape_.code.n());
+    encode_rows(s);
+  }
   // The rows' messages (the table's entries, pads), random tails and codewords are private.
   ~IndexCpu() override {
     for (Side &s : side_)
@@ -122,6 +144,7 @@ class IndexCpu : public IndexHolder {
 
   void open(const PositionList &at, Writer &file, std::vector<F> &columns) override {
     Opening o;
+    BLK_REQUIRE(!side_[0].word.empty(), "table: opened before its codewords were made (encode_words())");
     tree_->open(at, o, [this](u64 x, std::vector<F> &column) { column = column_at(x); });
     write_opening(file, tree_->shape(), at, o);
     columns = std::move(o.columns);  // the table has no mask rows: a column is its main symbols
@@ -143,12 +166,13 @@ class IndexCpu : public IndexHolder {
   struct Side {
     Row message, tail, word;  // row by row; every entry is written in encode_side()
   };
-  Side encode_side(const Table &rows, Coins &coins) const {
+  // The messages, pads drawn, and the random tails; no codewords.
+  Side draw_side(const Table &rows, Coins &coins) const {
     const Code &c = shape_.code;
     BLK_REQUIRE(!index_fault(shape_), "table: not a shape");
     BLK_REQUIRE(rows.deg == 1 && rows.rows == shape_.rows() && rows.len == shape_.plain(), "table: the rows do not fit the shape");
     Side s;
-    s.message.resize(shape_.rows() * c.ell), s.tail.resize(shape_.rows() * c.r), s.word.resize(shape_.rows() * c.n());
+    s.message.resize(shape_.rows() * c.ell), s.tail.resize(shape_.rows() * c.r);
     coins.fill(s.tail.data(), s.tail.size());
     // The coins are drawn in one order, row by row, before the rows are encoded side by side.
     for (u64 r = 0; r < shape_.rows(); r++) {
@@ -156,11 +180,21 @@ class IndexCpu : public IndexHolder {
       std::copy(&rows.a[r * rows.len], &rows.a[r * rows.len] + rows.len, m);
       coins.fill(m + shape_.plain(), shape_.pads());
     }
+    return s;
+  }
+  Side encode_side(const Table &rows, Coins &coins) const {
+    const Code &c = shape_.code;
+    Side s = draw_side(rows, coins);
+    s.word.resize(shape_.rows() * c.n());
+    encode_rows(s);
+    return s;
+  }
+  void encode_rows(Side &s) const {
+    const Code &c = shape_.code;
     const Encoder enc(c);
     index_cpu_pieces(shape_.rows(), 1, [&](u64 from, u64 to) {
       for (u64 r = from; r < to; r++) enc.encode(&s.message[r * c.ell], s.tail.data() + r * c.r, &s.word[r * c.n()]);
     });
-    return s;
   }
   std::vector<F> column_at(u64 x) const {
     const Side &s = side_[0];

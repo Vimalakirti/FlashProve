@@ -36,6 +36,7 @@
 #include "prover/weight_stream.cuh"
 #include "hash_commitment/hf_keeper_unit.h"
 #include "prover/batch_opening.h"
+#include <future>
 #include <thread>
 
 struct JoinedThread {
@@ -562,12 +563,19 @@ struct Prover {
   // prover/prover/session_kv.cuh): the configuration of a session's chunks, which replaces `frame`'s
   // plans of the first and second chains; and each chunk's KV table, committed before its first chain.
   std::unique_ptr<blk::SessionConfigured> session_frame;
+  // A session's KV table: chunk k's table for layer group g is kv_tables[k NGr + g].
   struct KvTable {
-    std::vector<i16> kx, v; // the chunk's keys after RoPE and values, [layer][t][dkv], for later chunks
-    blk::KvEntries M;                            // rows (x L + l) Gk + hk, columns t 2^ldh + ch: hidden values
+    std::vector<i16> kx, v; // the group's keys after RoPE and values, [lam][t][dkv], for later chunks
+    blk::KvEntries M;                            // rows (x Lam + lam) Gk + hk, columns t 2^ldh + ch: hidden values
     std::unique_ptr<blk::IndexCpu> index;
     blk::IndexName name;
-    std::vector<blk::u8> head;                   // a chunk file's head: TAG_CHUNK, the leaf, the KV table's name
+    blk::IndexKey key;
+    // Commits the table beside the layer sub-proof (session_kv_group()): `named` is ready once the
+    // name is (the root and the record); the thread goes on with the codewords' copy to host memory
+    // and M, which only the chunk's end and the close read: join `making` before them.
+    JoinedThread making;
+    std::future<void> named;
+    double made_s = 0, rest_s = 0;               // the name's seconds and the rest's, for -measure
     std::unique_ptr<blk::LinBegun> begun;
     std::unique_ptr<blk::LinBinding> binding;
     // Its shared chain, at the session's close.
@@ -582,7 +590,11 @@ struct Prover {
   JoinedThread kv_freeing; // wipes and frees a closed session's KV tables beside the next steps (session_kv_end())
   std::vector<blk::IndexName> kv_names;
   std::vector<blk::u8> session_file;
-  int session_kv_table(Slot &s);   // the chunk's forward pass and its KV table, before its first chain
+  std::vector<blk::u8> session_head;  // a chunk file's head: TAG_CHUNK and the leaf (its tables are named in its first chain)
+  int session_group = 0;              // the layer group whose sub-proofs run (the KV mask entries' table)
+  int session_kv_check(Slot &s);      // before a chunk: is there room for it
+  void session_kv_group(int g);       // after group g's forward pass: its KV table, committed on a thread
+  void session_kv_name(int g);        // before A_g's first message: the table's name in its plain scalars
   int session_kv_close();          // the KV tables' shared chains and the session's file
   std::vector<blk::u8> session_file_bytes(const std::vector<blk::u8> &weight_shared) const;  // header | weight table's shared chain | KV chains
   void session_binds(BatchBinds &binds, const blk::IndexName *table);
@@ -601,7 +613,7 @@ struct Prover {
   void session_use_chunk(int k, bool for_planning); // AG, the attention links' first moments, RoPE
   // The prefix's keys and values of group g for the current chunk ([lam][PR][dkv], 0 from p0 on) and
   // their limb planes, on the GPU; then the attention sub-proof and the forward pass read them.
-  i16 *pfK = nullptr, *pfV = nullptr;
+  i16 *pfK = nullptr, *pfV = nullptr, *kvK = nullptr, *kvV = nullptr;
   i8 *pfK0 = nullptr, *pfK1 = nullptr, *pfVt = nullptr;
   void session_prefix_load(int g);
   // The three public files' bytes, in the order in which they are hashed into the configuration

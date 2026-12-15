@@ -624,6 +624,7 @@ inline int Prover::prove_attention_fork(int g) {
     stage_clock.at(StageClock::Forward);
     fork_memory.run_begin(NGr + 1 + (int)(std::find(AO.begin(), AO.end(), AG[g].o) - AO.begin()));
     Hd.begin_fork(AG[g].h);
+    if (session_frame) session_group = g, session_kv_name(g); // the group's KV table, named in A_g's plain scalars
     chain_bind(chain.attention(g));
     Hd.door.link = chain.attention(g);
     ch::host.blob = [&Hd] {

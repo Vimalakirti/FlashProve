@@ -156,14 +156,15 @@ inline int Prover::prove_the_batch(BatchTimes &times) {
     snprintf(s.id, sizeof s.id, "%d", j);
     const double arrived = epoch();
     size_t whole0 = weight_stream.bytes_whole, topped0 = weight_stream.bytes_topped_up;
-    // Under a line lP the chunk's KV table comes first: its first chain names it (session_kv.cuh).
+    // Under a line lP the chunk commits a KV table per layer group in its proof, as each group's
+    // forward pass has run, and names it in its first chain (session_kv.cuh).
     if (session_frame) {
-      if (kv_tables.size() >= AGv.size()) {
+      if (kv_tables.size() / (size_t)NGr >= AGv.size()) {
         printf("refused (cp-session): the session's configuration holds %zu chunks\n", AGv.size());
         return the_batch_gets_no_proof(End::Refused, times);
       }
-      session_use_chunk((int)kv_tables.size(), false); // chunk k's attention sub-proofs, first message, RoPE
-      if (session_kv_table(s)) return the_batch_gets_no_proof(End::Refused, times);
+      session_use_chunk((int)(kv_tables.size() / (size_t)NGr), false); // chunk k's attention sub-proofs, first message, RoPE
+      if (session_kv_check(s)) return the_batch_gets_no_proof(End::Refused, times);
     }
     wave_carries = false;
     weight_stream.no_walk_follows = false;
@@ -301,7 +302,7 @@ inline void Prover::stage_the_proofs(Opening &o) {
         exit(4);
       }
       // A session's chunk with a KV table: a chunk file's head (session_kv.cuh).
-      const std::vector<blk::u8> &head = session_frame && s.part.chunk >= 0 ? kv_tables.at((size_t)s.part.chunk)->head : head_bytes;
+      const std::vector<blk::u8> &head = session_frame && s.part.chunk >= 0 ? session_head : head_bytes;
       ending.proofs_written = spool.stage_answer(s.id, {{"y", &s.y, 4},
                                                         {"proof", head.data(), head.size()},
                                                         {"proof", s.part.first->data(), s.part.first->size()}}) &&

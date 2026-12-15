@@ -141,6 +141,39 @@ static void test_helpers() {
 }
 
 
+// IndexCpu's second constructor (codewords and leaves made elsewhere), here fed by the CPU: under
+// the same coins it gives the table of the first, with the same root, record and openings.
+static void made_elsewhere(const LinWorld &w, const LinMatrix &M) {
+  const IndexShape &I = w.S.fold.index;
+  const Code &code = I.code;
+  TestCoins a_coins(21), b_coins(21);
+  IndexCpu a(I, lin_table_rows(w.S, M), a_coins);
+  auto encode = [&](const F *message, const F *tail) {
+    std::vector<F> words(I.rows() * code.n());
+    const Encoder enc(code);
+    for (u64 r = 0; r < I.rows(); r++) enc.encode(message + r * code.ell, tail + r * code.r, &words[r * code.n()]);
+    return words;
+  };
+  IndexCpu b(I, lin_table_rows(w.S, M), b_coins, toy_configuration(), [&](const F *message, const F *tail, const u8 *salts, Digest *out) {
+    const std::vector<F> words = encode(message, tail);
+    const OracleTreeShape t = index_tree(I, toy_configuration());
+    std::vector<F> column(I.rows());
+    for (u64 x = 0; x < code.n(); x++) {
+      for (u64 r = 0; r < I.rows(); r++) column[r] = words[r * code.n() + x];
+      out[x] = oracle_leaf(t, x, column.data(), column.size(), salts + x * t.salt_bytes);
+    }
+  });
+  CHECK(a.root() == b.root(), "a table made elsewhere has another root");
+  CHECK(record_bytes(a.record()) == record_bytes(b.record()), "a table made elsewhere has another record");
+  const PositionList at = PositionList::from_draws({0, 3, code.n() - 1, 5, 3}, code.log_n);
+  Writer fa, fb;
+  std::vector<F> ca, cb;
+  CHECK(ends_with("before its codewords were made", [&] { b.open(at, fb, cb); }), "a table made elsewhere opens without its codewords");
+  b.encode_words();
+  a.open(at, fa, ca), b.open(at, fb, cb);
+  CHECK(fa.bytes() == fb.bytes() && ca == cb, "a table made elsewhere opens otherwise");
+}
+
 int main() {
   test_helpers();
   size_t bytes_of_a_view = 0;
@@ -149,6 +182,7 @@ int main() {
     const LinWorld w = lin_world(t, TableTest::LATER);
     CHECK(!lin_fault(w.codes, w.S), "the case's shape is refused");
     const LinMatrix M = lin_matrix(w.S, 11);
+    if (&t == &CASES[0]) made_elsewhere(w, M);
     Committed c = commit(w, M, 21);
     const std::vector<bool> all(t.requests, true);
 

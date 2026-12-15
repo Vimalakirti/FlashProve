@@ -189,9 +189,13 @@ public:
         break;
       }
     // The link's plain scalars, as many as its shape has (the next token in the head's; with exr 2
-    // the bits of the set of experts in a layer segment's), from the u32 words at `word`.
+    // the bits of the set of experts in a layer segment's), from the u32 words at `word`; then those
+    // that more_plain() set for the link (a session's KV table's name, blocks/frame/session_kv.h).
     std::vector<blk::E> plain;
-    const size_t np = fixed_.shape.link[link].plain;
+    std::vector<blk::E> more;
+    if (link < more_plain_.size()) more = std::move(more_plain_[link]), more_plain_[link].clear();
+    BLK_REQUIRE(more.size() <= fixed_.shape.link[link].plain, "the chain: a link is given more plain scalars than its shape has");
+    const size_t np = fixed_.shape.link[link].plain - more.size();
     BLK_REQUIRE(!np || word, "the chain: a link with plain scalars was given no words");
     if (np) {
       std::vector<u32> w(np);
@@ -199,6 +203,7 @@ public:
       CK(cudaStreamSynchronize(stream_));
       for (u32 x : w) plain.push_back(blk::E::from(blk::from_u64(x)));
     }
+    plain.insert(plain.end(), more.begin(), more.end());
     std::vector<blk::TableId> laid;
     {
       const ChainClock part("first: lay", link, stream_);  // writes the arrays into the engine's tables
@@ -400,6 +405,11 @@ public:
     kv_slots_[t].push_back(std::move(slot));
   }
   std::vector<std::vector<blk::MaskSlot>> &kv_slots() { return kv_slots_; }
+  // Plain scalars that link `link`'s first() sends behind those from its words; used once.
+  void more_plain(size_t link, std::vector<blk::E> v) {
+    if (more_plain_.size() <= link) more_plain_.resize(link + 1);
+    more_plain_[link] = std::move(v);
+  }
 
   // take_back(), lend(): for the caller's own rounds between the calls above, on the CPU or in
   // kernels. take_back() waits for the stream's work, replays the stretch's rounds on the CPU and
@@ -441,7 +451,7 @@ public:
     if (engine_) give_factors_back();
     tables_.reset(), rows_.reset(), frame_.reset(), context_.reset(), channel_.reset(), proof_.reset(), binder_.reset();
     engine_ = nullptr;
-    own_.clear(), drawn_.clear(), index_slots_.clear(), kv_slots_.clear();
+    own_.clear(), drawn_.clear(), index_slots_.clear(), kv_slots_.clear(), more_plain_.clear();
     index_value_ = blk::E::zero();
     index_mask_coin_ = nullptr, index_masks_differ_ = nullptr;
   }
@@ -520,6 +530,7 @@ private:
   std::vector<blk::E> drawn_;
   std::vector<blk::MaskSlot> index_slots_;
   std::vector<std::vector<blk::MaskSlot>> kv_slots_;
+  std::vector<std::vector<blk::E>> more_plain_;
   blk::E index_value_ = blk::E::zero();  // of the entry that was taken last
   std::function<bool(u64, blk::F)> index_mask_coin_;  // see `index_masks_were_drawn`. May hold a bare pointer to the request's `coins`, which `clear_slot` (prover/prover/slot.h) destroys; `end` drops it
   std::function<u64(const blk::F *, u64, const std::vector<u64> &)> index_masks_differ_;  // likewise

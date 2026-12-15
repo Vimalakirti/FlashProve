@@ -34,7 +34,7 @@ struct BatchBinds {
   // first query (which replaces `second`), and its further parts, behind the weight table's.
   blk::u64 second_label = blk::LABEL_PROOF_SECOND_CHAIN;
   std::function<const blk::Planned &(const RequestPart &)> second_plan;
-  std::function<void(blk::Binder &, const RequestPart &, const blk::Sealed &shared)> second_of;
+  std::function<void(blk::Binder &, RequestPart &, const blk::Sealed &shared)> second_of; // may bind more into r (a session's chunk: its own KV tables' names)
   std::function<void(blk::ProverContext &, RequestPart &)> second_more;
 };
 

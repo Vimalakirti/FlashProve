@@ -200,6 +200,7 @@ inline void Prover::begin_request(Slot &s) {
 // Proves the request's layer sub-proof G_g and attention sub-proof A_g. Non-zero: internal error.
 inline int Prover::prove_layer_group(int g) {
   if (int rc = g_commit(g)) return rc; // -measure's stages forward and commit (stage_clock.h)
+  if (session_frame) session_kv_group(g); // the group's KV table, committed beside G_g
   stage_clock.at(StageClock::Tables);
   if (int rc = g_product_tests(g)) return rc;
   if (int rc = g_weight_tables(g)) return rc;
